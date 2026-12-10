@@ -62,6 +62,7 @@ static void *heap_caps_malloc(size_t, int) { return nullptr; }
 static size_t heap_caps_get_free_size(int) { return 90000; }
 static size_t heap_caps_get_largest_free_block(int) { return 60000; }
 static void clear_pending_json_body(pending_json_body &) {}
+static void drop_held_control_message() {}
 static void notify_status(const char *) {}
 static bool muse_proxy_enabled() { return proxy; }
 static esp_tls_t tls_instance;

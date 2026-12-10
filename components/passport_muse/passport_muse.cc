@@ -36,7 +36,8 @@ namespace {
 portMUX_TYPE s_lock = portMUX_INITIALIZER_UNLOCKED;
 passport_muse_snapshot_t s_view{};
 std::atomic<bool> s_active{false}, s_exit{false}, s_pressed{false}, s_cancel{false};
-std::atomic<bool> s_confirm{false}, s_pair_done{false}, s_refresh{false};
+std::atomic<int64_t> s_confirm_at{0};   // esp_timer time of the key press, 0: none
+std::atomic<bool> s_pair_done{false}, s_refresh{false};
 std::atomic<bool> s_connected_event{false};
 std::atomic<bool> s_prepare_event{false};
 std::atomic<const char *> s_connect_detail{"正在重新連線"};
@@ -199,7 +200,7 @@ void finished(uint32_t generation) {
 }
 void provision(const char *ssid, const char *, const char *access, const char *refresh,
                const char *username, const char *, bool, const char *,
-               const char *api, const char *host, uint32_t generation) {
+               const char *api, const char *host, const char *vm_id, uint32_t generation) {
     s_callbacks++;
     if (!s_exit && link_pairing_provisioning_session_valid(generation)) {
         pairing_view(PASSPORT_MUSE_PHONE_SETUP, "正在儲存手機配置", generation);
@@ -214,7 +215,8 @@ void provision(const char *ssid, const char *, const char *access, const char *r
             ble_server_send_pairing_status("wifi_connected", generation);
             bool ok = config_clear_setup_complete() && config_set_str("access_token", access) &&
                 config_set_str("refresh_token", refresh) && config_set_str("username", username ? username : "") &&
-                config_set_str("api_url_v2", api ? api : "") && config_set_str("noise_host", host ? host : "");
+                config_set_str("api_url_v2", api ? api : "") && config_set_str("noise_host", host ? host : "") &&
+                config_set_str("node_id", s_node) && config_set_str("setup_vm", vm_id ? vm_id : "");
             // Pairing records are encrypted and physically confirmed. Commit
             // only if this exact session is still valid after the NVS writes.
             ok = ok && !s_exit && link_pairing_commit_provisioning(generation, config_mark_setup_complete);
@@ -244,7 +246,15 @@ void unpair() {
     s_exit = true;
     view(PASSPORT_MUSE_ERROR, "已解除配對，重新進入可配對");
 }
+// The id the stored credentials were issued for. Firmware before ids were
+// stored always offered homelink-<id>; a new setup gets gadget-<id>.
+void load_node_id() {
+    if (!s_paired || !config_get_str("node_id", s_node, sizeof(s_node)))
+        snprintf(s_node, sizeof(s_node), "%s-%.2s%.2s%.2s", s_paired ? "homelink" : "gadget", s_mac + 9, s_mac + 12, s_mac + 15);
+    if (noise_ctrl_initialized()) noise_ctrl_set_node_id(s_node);
+}
 void setup_ble() {
+    load_node_id();
     const ble_callbacks_t callbacks = {
         .on_provision = provision, .on_wifi_scan = scan, .on_ota = nullptr,
         .on_unpair = unpair, .on_get_device_info = device_info,
@@ -333,7 +343,8 @@ bool connect_account(bool refresh_first) {
         // The SDK's token endpoint calls this field device_id, but upstream
         // supplies the advertised node_id, not the pairing transcript device_id.
         int refreshed = vm_api_refresh_device_token(nullptr, refresh, s_node, &tokens, nullptr);
-        refresh_rejected = refreshed == VM_API_ERR_AUTH;
+        // 401: this credential never works again. 403: refused for now.
+        refresh_rejected = refreshed == VM_API_ERR_REVOKED;
         if (refreshed == 0) {
             if (config_set_str("access_token", tokens.access_token) && config_set_str("refresh_token", tokens.refresh_token)) {
                 strlcpy(access, tokens.access_token, 4096);
@@ -343,7 +354,11 @@ bool connect_account(bool refresh_first) {
         vm_device_tokens_free(&tokens);
     }
     free(access); free(refresh);
+    // The VM the phone used during setup while it is still listed, else the default.
     const vm_info_t *vm = count > 0 ? vm_find_default(vms, count) : nullptr;
+    char setup_vm[65];
+    if (config_get_str("setup_vm", setup_vm, sizeof(setup_vm)) && setup_vm[0])
+        for (int i = 0; i < count; i++) if (vms[i].vm_id && !strcmp(vms[i].vm_id, setup_vm)) vm = &vms[i];
     bool ok = !s_exit && vm && noise_ctrl_connect(vm->vm_id, vm->vm_auth_token, WifiManager::GetInstance().GetSsid().c_str());
     vm_list_free(vms, count > 0 ? count : 0);
     s_retryable = !ok && !storage_failed && !refresh_rejected && count != VM_API_ERR_AUTH && count != 0;
@@ -401,14 +416,14 @@ void worker(void *) {
             ble_server_full_shutdown(); link_pairing_reset();
             muse_hatch_stop();
             if (!s_exit && config_clear_pairing()) {
-                s_paired = false; s_pair_done = false; s_refresh = false; s_confirm = false;
+                s_paired = false; s_pair_done = false; s_refresh = false; s_confirm_at = 0;
                 portENTER_CRITICAL(&s_lock); s_view.paired = false; portEXIT_CRITICAL(&s_lock);
                 setup_ble();
             } else if (!s_exit) view(PASSPORT_MUSE_ERROR, "配對記錄未清除，請返回重試");
         }
-        if (s_confirm.exchange(false)) {
+        if (int64_t pressed_at = s_confirm_at.exchange(0)) {
             passport_muse_snapshot_t current; passport_muse_snapshot(&current);
-            uint32_t gen = link_pairing_confirm_active_session();
+            uint32_t gen = link_pairing_confirm_active_session(pressed_at);
             if (gen) {
                 if (ble_server_send_pairing_status("pairing_confirmed", gen))
                     pairing_view(PASSPORT_MUSE_PHONE_SETUP, "請在手機選擇當前 Wi-Fi", gen);
@@ -472,8 +487,9 @@ void worker(void *) {
             was_online = online;
             if (current.stage == PASSPORT_MUSE_READY) retry_delay = 10000000;
         }
-        bool pressed = s_pressed;
-        if (s_cancel.exchange(false)) {
+        // Unpaired there is no turn to start or cancel: the pairing prompt must stay up.
+        bool pressed = s_pressed && s_paired;
+        if (s_cancel.exchange(false) && s_paired) {
             pressed = false; s_pressed = false;
             muse_hatch_turn_cancel();
             if (recording) { recording = false; bsp_audio_deinit(); }
@@ -557,6 +573,7 @@ void worker(void *) {
 
 extern "C" bool muse_wifi_connected(void) { return WifiManager::GetInstance().IsConnected(); }
 extern "C" bool muse_link_hatch_linked(void) { return s_paired; }
+extern "C" const char *muse_chat_node_id(void) { return s_node; }
 extern "C" bool muse_link_req_ready(void) { return noise_ctrl_is_connected(); }
 extern "C" int64_t muse_link_req_open(const char *v, const char *p, const char *const *h, bool e, muse_link_req_cb cb, void *ctx) {
     return noise_ctrl_req_open(v, p, h, e, cb, ctx);
@@ -593,7 +610,7 @@ extern "C" void passport_muse_proxy_config(char *host, size_t cap, uint16_t *por
 }
 extern "C" esp_err_t passport_muse_start(void) {
     if (s_active.exchange(true)) return ESP_ERR_INVALID_STATE;
-    s_exit = false; s_pressed = false; s_cancel = false; s_confirm = false; s_pair_done = false; s_refresh = false; s_repair = false;
+    s_exit = false; s_pressed = false; s_cancel = false; s_confirm_at = 0; s_pair_done = false; s_refresh = false; s_repair = false;
     s_connected_event = false;
     s_prepare_event = false;
     s_connect_detail = "正在重新連線";
@@ -602,7 +619,7 @@ extern "C" esp_err_t passport_muse_start(void) {
     s_paired = paired;
     uint8_t mac[6]; esp_read_mac(mac, ESP_MAC_WIFI_STA);
     snprintf(s_mac, sizeof(s_mac), "%02x:%02x:%02x:%02x:%02x:%02x", mac[0],mac[1],mac[2],mac[3],mac[4],mac[5]);
-    snprintf(s_node, sizeof(s_node), "homelink-%02x%02x%02x", mac[3],mac[4],mac[5]);
+    load_node_id();
     snprintf(s_device_id, sizeof(s_device_id), "hatch-link:%s", s_mac);
     snprintf(s_ble_name, sizeof(s_ble_name), "MuseGadget-%02X%02X%02X", mac[3],mac[4],mac[5]);
     portENTER_CRITICAL(&s_lock);
@@ -644,9 +661,9 @@ extern "C" bool passport_muse_stop(void) {
     return !ble_server_is_started();
 }
 extern "C" void passport_muse_key(bool pressed, bool cancel) { s_pressed = pressed; if (cancel) s_cancel = true; }
-extern "C" void passport_muse_confirm(void) {
+extern "C" void passport_muse_confirm(int64_t pressed_at_us) {
     if (s_active && !s_worker_running) { passport_muse_stop(); passport_muse_start(); }
-    else s_confirm = true;
+    else s_confirm_at = pressed_at_us > 0 ? pressed_at_us : 1;
 }
 extern "C" void passport_muse_repair(void) {
     passport_muse_snapshot_t state; passport_muse_snapshot(&state);

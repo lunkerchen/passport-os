@@ -797,6 +797,11 @@ int muse_https_exchange(const char *url, const char *method, const char *auth,
         parsed_url_t next;
         int followed = location ? apply_location(&cur, location, &next) : -1;
         free(location);
+        /* As vm_api.c: the body carries the SDK token, so never another origin. */
+        if (followed == 0 && (strcasecmp(cur.host, next.host) != 0 || cur.port != next.port)) {
+            free_url(&next);
+            followed = -1;
+        }
         if (followed != 0) {
             *status = st;
             *resp = calloc(1, 1);
@@ -804,7 +809,6 @@ int muse_https_exchange(const char *url, const char *method, const char *auth,
             free_url(&cur);
             return *resp ? 0 : -1;
         }
-        if (strcasecmp(cur.host, next.host) != 0 || cur.port != next.port) use_auth = NULL;
         if (st == 301 || st == 302 || st == 303) {
             snprintf(method_buf, sizeof(method_buf), "GET");
             use_body = NULL;

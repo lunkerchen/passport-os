@@ -7,6 +7,7 @@
 #include "ui_pixel.h"
 #include "wifi_manager.h"
 #include "muse_avatar_frames.h"
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 
@@ -19,12 +20,18 @@ bool s_page_dirty, s_showing_reply;
 lv_timer_t *s_timer;
 ui_pixel_battery_t s_battery{};
 lv_obj_t *s_wifi_bars[3] = {nullptr, nullptr, nullptr};
-passport_muse_stage_t s_stage;
+std::atomic<passport_muse_stage_t> s_stage;
 bool s_started;
 uint32_t s_stage_at, s_layout_at, s_happy_until, s_battery_at, s_clock_at;
 int s_frame, s_layout, s_from_size, s_from_y, s_from_status, s_size, s_y, s_status_y;
 uint16_t s_level;
 uint32_t s_repair_armed_until;
+int64_t s_ok_pressed_at;
+// The key task reports a press after three 20 ms samples.
+constexpr int64_t kDebounceUs = 60000;
+// A stage's text is set before LVGL draws it and the panel takes it.
+constexpr int64_t kDrawUs = 100000;
+std::atomic<int64_t> s_stage_shown_us;
 static const lv_image_colorkey_t kTransparent = {{0,0,0},{0,0,0}};
 
 lv_obj_t *label(const char *text, int y, int height, uint32_t color) {
@@ -77,6 +84,13 @@ void composition(int layout, uint32_t now) {
 bool pairing_problem(const char *detail) {
     return std::strstr(detail, "配對") || std::strstr(detail, "重新新增");
 }
+// Pairing needs the user: an older reply must not cover its steps or problems.
+bool reply_visible(const passport_muse_snapshot_t &state) {
+    return state.reply_is_answer && state.reply[0] && state.stage != PASSPORT_MUSE_NEEDS_TOKEN &&
+           state.stage != PASSPORT_MUSE_PAIRING && state.stage != PASSPORT_MUSE_CONFIRM &&
+           state.stage != PASSPORT_MUSE_PHONE_SETUP &&
+           !(state.stage == PASSPORT_MUSE_ERROR && pairing_problem(state.detail));
+}
 // The footer must not contradict the detail: pairing problems are fixed by
 // pairing again, and memory/Bluetooth leftovers only clear after leaving.
 // Network errors never suggest pairing: it wipes the account link, and
@@ -109,7 +123,8 @@ void refresh() {
     uint32_t now = lv_tick_get();
     passport_muse_snapshot_t state; passport_muse_snapshot(&state);
     bool changed = !s_started || state.stage != s_stage;
-    if (changed) { s_stage = state.stage; s_stage_at = now; s_clock_at = now - 1000; s_level = 0; }
+    // key() runs on another task and reads these two in the opposite order.
+    if (changed) { s_stage_shown_us = INT64_MAX; s_stage = state.stage; s_stage_at = now; s_clock_at = now - 1000; s_level = 0; }
     ui_pixel_label_set_text(s_name, std::strcmp(state.name, "Muse") == 0 ? "" : state.name);
     const char *status = "連線你的 Muse", *action = "手機設定頁新增 Muse", *detail = "在手機設定頁填寫 SDK Token";
     bool guidance = true;
@@ -131,7 +146,7 @@ void refresh() {
             action = (int32_t)(s_repair_armed_until - now) > 0 ? "再次長按下鍵清除配對" : error_action(state.detail);
             break;
     }
-    bool showing_reply = state.reply_is_answer && state.reply[0];
+    bool showing_reply = reply_visible(state);
     if (showing_reply && (state.reply_revision != s_reply_revision || s_page_dirty)) {
         char page[256];
         if (state.reply_revision != s_reply_revision) {
@@ -174,6 +189,7 @@ void refresh() {
         ui_pixel_label_set_text(s_detail, detail); s_clock_at = now;
     }
     ui_pixel_label_set_text(s_action, action);
+    if (changed) s_stage_shown_us = esp_timer_get_time() + kDrawUs;
     int layout = showing_reply ? 2 : guidance ? 1 : 0;
     if (!s_started) {
         s_size = s_from_size = layout == 2 ? 96 : layout == 1 ? 128 : 192;
@@ -264,14 +280,18 @@ void key(uint8_t button, app_btn_event_t event, uint16_t) {
         s_repair_armed_until = 0;
         passport_muse_repair();
     }
+    if (button == BSP_BTN_OK && event == BTN_EVT_PRESS) s_ok_pressed_at = esp_timer_get_time() - kDebounceUs;
     if (button == BSP_BTN_OK && event == BTN_EVT_CLICK) {
+        const int64_t pressed_at = s_ok_pressed_at;
+        s_ok_pressed_at = 0;
         passport_muse_snapshot_t state; passport_muse_snapshot(&state);
-        if (state.reply_is_answer && state.reply[0] && state.stage != PASSPORT_MUSE_ERROR) {
+        if (reply_visible(state) && state.stage != PASSPORT_MUSE_ERROR) {
             if (state.reply_revision != s_reply_revision) { s_page_at = 0; s_page_number = 1; }
             else if (s_next_page < sizeof(state.reply) && state.reply[s_next_page]) { s_page_at = s_next_page; s_page_number++; }
             else { s_page_at = 0; s_page_number = 1; }
             s_page_dirty = true;
-        } else passport_muse_confirm();
+        } else passport_muse_confirm(state.stage == PASSPORT_MUSE_CONFIRM && s_stage == PASSPORT_MUSE_CONFIRM &&
+                                       pressed_at > s_stage_shown_us ? pressed_at : 0);
     }
 }
 }

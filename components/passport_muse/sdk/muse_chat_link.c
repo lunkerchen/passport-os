@@ -141,6 +141,7 @@ typedef struct {
  * session and return them before Radio or Xiaozhi starts. */
 typedef struct {
     row_t *row, *delta, *pending, *pump_pending;
+    muse_chat_rejected_t rejected;      /* under s_rx_lock */
     char *ack;
     row_stream_t *stream;
 } chat_mem_t;
@@ -174,6 +175,7 @@ static turn_t *s_turn_mem;
 #define s_row (*s_mem->row)
 #define s_delta (*s_mem->delta)
 #define s_pending (s_mem->pending)
+#define s_rejected (s_mem->rejected)
 #define s_turn (*s_turn_mem)
 #define s_pump_pending (*s_mem->pump_pending)
 
@@ -182,10 +184,19 @@ static bool related(const row_t *row)
     if (!strcmp(row->event, "message.user")) {
         return !s_note_id[0] || !strcmp(row->msg, s_note_id) || !strcmp(row->msg, s_parent_id);
     }
-    if (!s_note_id[0] || !row->reply_to[0]
-        || !strcmp(row->reply_to, s_note_id) || !strcmp(row->reply_to, s_parent_id)) return true;
+    if (muse_chat_is_rejected(&s_rejected, row->msg)) return false;
+    if (!s_note_id[0]) return true;
+    /* After overflow, parentless events must match a correlated delta. */
+    const char *parent = row->reply_to;
+    if (!parent[0]) {
+        if (!s_rejected.overflow) return true;
+        if (strcmp(row->msg, s_delta.msg) || !s_delta.reply_to[0]) return false;
+        parent = s_delta.reply_to;
+    }
+    if (!strcmp(parent, s_note_id) || !strcmp(parent, s_parent_id)) return true;
     for (unsigned i = 0; i < s_chain_count; i++)
-        if (!strcmp(row->reply_to, s_chain[i])) return true;
+        if (!strcmp(parent, s_chain[i])) return true;
+    if (row->reply_to[0]) muse_chat_reject(&s_rejected, row->msg);
     return false;
 }
 
@@ -314,7 +325,10 @@ static void rx_clear(rx_t *rx)
         s_early_evicted = false;
         s_note_id[0] = s_parent_id[0] = 0;
         s_chain_count = 0;
-        if (s_mem) memset(&s_delta, 0, sizeof(s_delta));
+        if (s_mem) {
+            memset(&s_rejected, 0, sizeof(s_rejected));
+            memset(&s_delta, 0, sizeof(s_delta));
+        }
     }
 }
 
@@ -748,8 +762,10 @@ void muse_hatch_turn_begin(void)
         fail("OUT OF MEMORY");
         return;
     }
-    if (!request(RX_NOTE, "POST", "/chat/stream", true, false)
-        || !muse_link_req_send(s_stream[RX_NOTE], MUSE_HATCH_NOTE_HEAD, sizeof(MUSE_HATCH_NOTE_HEAD) - 1, false, SEND_WAIT_MS)) {
+    char head[MUSE_NOTE_HEAD_MAX];   /* names the node (muse_chat_priv.h) */
+    size_t head_len = muse_note_head(head, sizeof(head), muse_chat_node_id());
+    if (!head_len || !request(RX_NOTE, "POST", "/chat/stream", true, false)
+        || !muse_link_req_send(s_stream[RX_NOTE], head, head_len, false, SEND_WAIT_MS)) {
         send_fail("CAN'T REACH MUSE");
         return;
     }

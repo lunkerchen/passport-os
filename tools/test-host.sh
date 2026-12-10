@@ -103,6 +103,8 @@ python3 tests/test_input_serial_dispatch.py
 python3 tests/test_button_poll.py
 python3 tests/test_bsp_button.py
 python3 tests/test_muse_queue.py
+python3 tests/test_muse_vm_api.py
+python3 tests/test_muse_ui_guards.py
 python3 tests/test_bsp_audio_profiles.py
 python3 tests/test_memory_telemetry.py
 python3 tests/test_radio_lifecycle.py

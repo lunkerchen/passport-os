@@ -1,7 +1,8 @@
 # Muse SDK adapter provenance
 
 Protocol implementation from https://github.com/facebookincubator/muse-gadget-sdk
-Commit: 4bd647bc805b2e0de49dc894c0680225ce29bd06 (2026-10-05 checkout).
+Commit: 799c86f2ef4785d2f6da577400b65825ae059af3 (2026-12-09 checkout;
+first vendored at 4bd647bc805b2e0de49dc894c0680225ce29bd06).
 Copyright (c) Meta Platforms, Inc. and affiliates. Apache-2.0; see LICENSE.
 
 This is a community port to ESP-IDF 5.5 / ESP32-C3, not an officially supported SDK build.
@@ -53,3 +54,12 @@ Its AES-GCM calls use the same mbedTLS authenticated implementation directly to
 avoid PSA payload isolation copies in scarce internal RAM. Other PSA algorithms
 and other targets retain their upstream paths. Host checks cover 16 KiB payloads,
 byte compatibility with PSA, invalid tags, empty bodies and multi-frame assembly.
+
+The 2026-12 sync merges the upstream changes this board uses: the Gadget API
+routes (/api/gadget/control and /me) and "gadget" registration, control messages
+split across frames, dead-connection detection, node_id in voice notes, refused
+reply tracking, 401/403 token handling, same-origin redirects, the Muse server
+allow-list, preferred_vm_id and gadget-<id> node ids (credentials stored without
+an id keep homelink-<id>). Left out because this build has no use for them: the
+BLE device session and LC3 audio, device keys and VM attestation, TLS session
+tickets, per-network proxies, avatar sync, SAFE mode and connectivity history.

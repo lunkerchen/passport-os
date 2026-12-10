@@ -16,13 +16,14 @@ class PairingDispatch(unittest.TestCase):
                           source.index('static StaticQueue_t s_dispatch_queue_buf;')]
         workers = source[source.index('static BaseType_t queue_dispatch('):
                          source.index('static void dispatch_worker(')]
-        provision = source[source.index('typedef struct {', source.index('} dispatch_job_t;')):
+        provision = source[source.index('#define VM_ID_MAX'):
                            source.index('static void scan_task(')]
         optional = source[source.index('static const char *optional_ota_url('):
                           source.index('static void unpair_task(')]
         dispatch = source[source.index('static bool is_sensitive_setup_action('):
                           source.index('static void dispatch_command(const ')]
         prelude = r'''
+#include "muse_server_hosts.h"
 #include <assert.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -96,19 +97,20 @@ static void ble_ota_task(void *p) { (void)p; }
 static void unpair_task(void *p) { (void)p; }
 static void device_info_task(void *p) { (void)p; }
 static void pairing_client_finished_task(void *p) { (void)p; }
+static const char *want_password="test-password", *want_vm="vm-1";
 static void on_provision(const char *ssid,const char *password,const char *access,
                          const char *refresh,const char *username,const char *ota,
-                         bool force,const char *api,const char *api2,const char *host,uint32_t gen) {
+                         bool force,const char *api,const char *api2,const char *host,const char *vm,uint32_t gen) {
     callbacks++;
-    assert(!strcmp(ssid,"test-network") && !strcmp(password,"test-password"));
+    assert(!strcmp(ssid,"test-network") && !strcmp(password,want_password) && !strcmp(vm,want_vm));
     assert(strlen(access)==1000 && strlen(refresh)==1000);
     assert(access[0]=='a' && refresh[0]=='r' && gen==7);
     assert(!strcmp(username,"test-user") && !strcmp(ota,"https://example.test/ota"));
-    assert(force && !strcmp(api,"https://example.test/v1"));
-    assert(!strcmp(api2,"https://example.test/v2") && !strcmp(host,"example.test"));
+    assert(force && !strcmp(api,"https://hatch-api.meta.ai"));
+    assert(!strcmp(api2,"https://api.muse.ai") && !strcmp(host,"hatch.metaaivm.com"));
 }
 static struct { void (*on_provision)(const char *,const char *,const char *,const char *,
-                    const char *,const char *,bool,const char *,const char *,const char *,uint32_t); } s_cb={on_provision};
+                    const char *,const char *,bool,const char *,const char *,const char *,const char *,uint32_t); } s_cb={on_provision};
 #define malloc test_malloc
 #define calloc test_calloc
 #define free test_free
@@ -144,8 +146,8 @@ int main(void) {
     snprintf(command,sizeof(command),"{\"action\":\"provision_v2\",\"ssid\":\"test-network\","
         "\"password\":\"test-password\",\"access_token\":\"%s\",\"refresh_token\":\"%s\","
         "\"token_type\":\"device\",\"username\":\"test-user\",\"ota_url\":\"https://example.test/ota\","
-        "\"ota_force\":true,\"api_url\":\"https://example.test/v1\","
-        "\"api_url_v2\":\"https://example.test/v2\",\"noise_host\":\"example.test\"}",access,refresh);
+        "\"ota_force\":true,\"api_url\":\"https://hatch-api.meta.ai\","
+        "\"api_url_v2\":\"https://api.muse.ai\",\"noise_host\":\"hatch.metaaivm.com\",\"preferred_vm_id\":\"vm-1\"}",access,refresh);
     run(false); assert(callbacks==1 && tasks==1);
     run(true); assert(callbacks==2 && tasks==2);
     fail_task=true; run(true);
@@ -163,6 +165,31 @@ int main(void) {
     assert(callbacks==3 && !strcmp(last_status,"error_pairing_confirm_required"));
     confirmed=true; s_shutting_down=true; run(false); assert(callbacks==3);
     s_shutting_down=false; run(true); assert(callbacks==4);
+    /* Credentials never go to a host that isn't Muse's. */
+    char *host=strstr(command,"hatch.metaaivm.com"); host[0]='x'; run(true);
+    assert(callbacks==4 && !strcmp(last_status,"error_invalid_host")); host[0]='h';
+    char *api=strstr(command,"api.muse.ai"); api[0]='x'; run(true);
+    assert(callbacks==4 && !strcmp(last_status,"error_invalid_host")); api[0]='a';
+    /* A VM hint that isn't an id is dropped, the setup goes on. */
+    char *vm=strstr(command,"vm-1"); vm[2]=' '; want_vm=""; run(true); assert(callbacks==5); vm[2]='-'; want_vm="vm-1";
+    /* A NUL would hide the rest of a value from every check: refuse the command. */
+    char saved[sizeof(command)]; memcpy(saved,command,sizeof(command));
+    vm=strstr(command,"vm-1"); strcpy(vm,"vm-1\\u0000 bad\"}"); run(true);
+    assert(callbacks==5 && !strcmp(last_status,"error_invalid_command"));
+    memcpy(command,saved,sizeof(command));
+    vm=strstr(command,"vm-1"); strcpy(vm,"v\\\\u0000\"}"); want_vm="v\\u0000"; run(true); assert(callbacks==6);
+    memcpy(command,saved,sizeof(command)); want_vm="vm-1";
+    /* Raw NULs, inside a value or outside every quote, plain or decrypted. */
+    for(int at_end=0;at_end<2;at_end++) for(int plain=0;plain<2;plain++) {
+        size_t n=strlen(command); last_status[0]=0;
+        if(at_end) memcpy(command+n,"\0x",2); else strstr(command,"vm-1")[2]=0;
+        expected_json=0; dispatch_command_ex((const uint8_t *)command,n+(at_end?2:0),!plain);
+        assert(!pending_job && callbacks==6 && !strcmp(last_status,"error_invalid_command"));
+        memcpy(command,saved,sizeof(command));
+    }
+    /* An empty password is an open network. */
+    char *pw=strstr(command,"test-password"); memmove(pw,pw+13,strlen(pw+13)+1);
+    want_password=""; run(true); assert(callbacks==7);
     puts("BLE provision dispatch: ownership, early JSON release, OOM, session guards: PASS");
 }
 '''
@@ -177,7 +204,7 @@ int main(void) {
             compiled = subprocess.run([
                 os.environ.get('CC', 'cc'), '-std=gnu11', '-Wall', '-Wextra', '-Werror',
                 '-Wno-unused-parameter', '-fsanitize=address,undefined',
-                '-I', str(cjson), str(c), str(cjson / 'cJSON.c'), '-o', str(binary)
+                '-I', str(cjson), '-I', str(ROOT / 'components/passport_muse/sdk'), str(c), str(cjson / 'cJSON.c'), '-o', str(binary)
             ], capture_output=True, text=True)
             self.assertEqual(compiled.returncode, 0, compiled.stderr)
             subprocess.run([str(binary)], check=True)

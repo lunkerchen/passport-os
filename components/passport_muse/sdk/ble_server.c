@@ -17,6 +17,7 @@
 #include "ble_server.h"
 #include "stack_monitor.h"
 #include "muse_pairing_memory.h"
+#include "muse_server_hosts.h"
 
 #include <string.h>
 #include <stdlib.h>
@@ -175,6 +176,8 @@ static void dispatch_worker_stop(void) {
     s_dispatch_worker = NULL;
 }
 
+#define VM_ID_MAX 64   // protocols/README.md, preferred_vm_id
+
 typedef struct {
     char *ssid;
     char *password;
@@ -187,6 +190,7 @@ typedef struct {
     char *api_url_v2;
     char *noise_host;
     uint32_t session_generation;
+    char preferred_vm_id[VM_ID_MAX + 1];
 } provision_args_t;
 
 static char *dup_str(const char *s) {
@@ -217,6 +221,21 @@ static void delete_command_json(cJSON *root, bool decrypted) {
     cJSON_Delete(root);
 }
 
+static bool server_allowed(cJSON *root, const char *key, bool (*allowed)(const char *)) {
+    cJSON *item = cJSON_GetObjectItem(root, key);
+    return !cJSON_IsString(item) || allowed(item->valuestring);
+}
+
+// The VM the phone was connected to during setup. Only a hint, so a value that
+// isn't a VM id is dropped rather than refusing the setup.
+static void copy_preferred_vm_id(cJSON *root, char out[VM_ID_MAX + 1]) {
+    cJSON *item = cJSON_GetObjectItem(root, "preferred_vm_id");
+    out[0] = '\0';
+    if (!cJSON_IsString(item) || !item->valuestring || strlen(item->valuestring) > VM_ID_MAX) return;
+    for (const char *c = item->valuestring; *c; c++) if (*c < 0x21 || *c > 0x7e) return;
+    strcpy(out, item->valuestring);
+}
+
 static void free_provision_args(provision_args_t *a) {
     secure_free_str(a->ssid);
     secure_free_str(a->password);
@@ -244,6 +263,7 @@ static void provision_task(void *arg) {
                           a->api_url ? a->api_url : "",
                           a->api_url_v2 ? a->api_url_v2 : "",
                           a->noise_host ? a->noise_host : "",
+                          a->preferred_vm_id,
                           a->session_generation);
     }
     free_provision_args(a);
@@ -337,12 +357,15 @@ static bool is_exact_client_finished(cJSON *root) {
            && strcmp(only->valuestring, "pairing_client_finished") == 0;
 }
 
-static bool command_json_depth_valid(const uint8_t *data, size_t len) {
+static bool command_json_valid(const uint8_t *data, size_t len) {
     unsigned depth = 0;
     bool quoted = false, escaped = false;
     for (size_t i = 0; i < len; i++) {
         uint8_t c = data[i];
+        // cJSON strings are C strings: past a NUL a value would go unchecked.
+        if (!c) return false;
         if (quoted) {
+            if (escaped && c == 'u' && len - i > 4 && !memcmp(data + i + 1, "0000", 4)) return false;
             if (escaped) escaped = false;
             else if (c == '\\') escaped = true;
             else if (c == '"') quoted = false;
@@ -358,7 +381,7 @@ static bool command_json_depth_valid(const uint8_t *data, size_t len) {
 }
 
 static void dispatch_command_ex(const uint8_t *data, size_t len, bool decrypted) {
-    if (!command_json_depth_valid(data, len)) {
+    if (!command_json_valid(data, len)) {
         ble_server_send_status("error_invalid_command");
         return;
     }
@@ -466,11 +489,16 @@ static void dispatch_command_ex(const uint8_t *data, size_t len, bool decrypted)
         const char *ota_url = optional_ota_url(root);
         if (!cJSON_IsString(s) || !cJSON_IsString(p) || !cJSON_IsString(at)
             || !s->valuestring || !p->valuestring || !at->valuestring
-            || !*s->valuestring || !*p->valuestring || !*at->valuestring
+            || !*s->valuestring || !*at->valuestring   // an empty password is an open network
             || !cJSON_IsString(rt) || !rt->valuestring || !*rt->valuestring
             || !cJSON_IsString(tt) || !tt->valuestring
             || strcmp(tt->valuestring, "device") != 0) {
             ble_server_send_status("error_missing_credentials");
+        } else if (!server_allowed(root, "api_url", muse_server_api_allowed)
+                   || !server_allowed(root, "api_url_v2", muse_server_api_allowed)
+                   || !server_allowed(root, "noise_host", muse_server_noise_allowed)) {
+            // Account and VM credentials only ever go to Muse's own servers.
+            ble_server_send_status("error_invalid_host");
         } else {
             provision_args_t *a = calloc(1, sizeof(*a));
             if (!a) {
@@ -511,6 +539,7 @@ static void dispatch_command_ex(const uint8_t *data, size_t len, bool decrypted)
             if (cJSON_IsString(nh) && nh->valuestring && *nh->valuestring) {
                 a->noise_host = dup_str(nh->valuestring);
             }
+            copy_preferred_vm_id(root, a->preferred_vm_id);
             if (!a->ssid || !a->password || !a->access_token || !a->refresh_token
                 || (cJSON_IsString(u) && u->valuestring && !a->username)
                 || (cJSON_IsString(au) && au->valuestring && *au->valuestring && !a->api_url)
@@ -765,7 +794,7 @@ static bool send_status(const char *status, uint32_t generation) {
     bool sent = false;
     xSemaphoreTake(s_tx_mutex, portMAX_DELAY);
     uint32_t record_generation = 0;
-    char *encrypted = link_pairing_encrypt_status(status, generation, &record_generation);
+    char *encrypted = link_pairing_encrypt_status(status, NULL, generation, &record_generation);
     if (encrypted) {
         snprintf(s_last_status, sizeof(s_last_status), "encrypted_status");
         sent = send_chunked_locked(encrypted, record_generation);

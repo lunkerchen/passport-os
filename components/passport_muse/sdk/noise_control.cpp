@@ -15,6 +15,7 @@
  */
 
 #include "noise_control.h"
+#include "muse_server_hosts.h"
 #include "stack_monitor.h"
 #include "noise_upgrade.h"
 #include "noise_tunnel_internal.h"
@@ -64,7 +65,7 @@ static char s_noise_host[256] = NOISE_DEFAULT_HOST;
 #define NOISE_PATH       "/v1/noise"
 #define NOISE_PORT       443
 #define CTRL_STREAM_ID   1
-// One-shot GET /identity for the agent's name (TUNNEL_STREAM_ID is 2).
+// One-shot GET /api/gadget/me for the agent's name (TUNNEL_STREAM_ID is 2).
 #define IDENTITY_STREAM_ID 3
 // Without include_markdown the identity reply is ~3 KB of JSON, mostly avatar
 // asset paths. Held only until it is parsed.
@@ -80,6 +81,11 @@ static char s_noise_host[256] = NOISE_DEFAULT_HOST;
 #define RECONNECT_AUTH_FAILED_MS  60000
 #define RECONNECT_DELAY_STEP_MS   250
 #define KEEPALIVE_INTERVAL_MS     60000
+// A half-open TCP connection (the WAN drops, then comes back with the NAT
+// mapping gone) keeps accepting our writes, so a send failure can take lwIP's
+// whole retransmit budget (15+ minutes) to surface. Only inbound traffic proves
+// the VM can still reach us: give up after two unanswered keepalive pings.
+#define RX_IDLE_TIMEOUT_MS        150000
 #define POWER_SAVE_QUIET_MS       1000    // noise_ctrl_set_power_save(): quiet this long,
 #define POWER_SAVE_POLL_MS        100     // then poll this often
 #define IDLE_QUIET_MS             50      // otherwise quiet this long,
@@ -162,7 +168,7 @@ static std::atomic<bool> s_running{false};
 static std::atomic<bool> s_power_save{false};
 // link.register request id for the current session, and whether its reply has
 // arrived. The tunnel data-plane stream is only opened AFTER the register reply,
-// because the server authorizes /link-tunnel by checking that a device has
+// because the server authorizes /api/gadget/tunnel by checking that a device has
 // registered on this same Noise connection (see ingress-rev-proxy
 // link_tunnel_authorized_by_daemon). Opening earlier races the registration and
 // draws a 403 that would otherwise wait out the tunnel reopen interval (~5s+).
@@ -803,6 +809,13 @@ static void clear_pending_json_body(pending_json_body &body) {
     body = {};
 }
 
+// The control stream, the tunnel and the agent's name are on the VM's Gadget
+// API; there is no legacy daemon-route fallback (docs/product-integration.md).
+static constexpr ServiceType GADGET_SERVICE = ServiceType::Gadget;
+#define GADGET_CONTROL_PATH  "/api/gadget/control"
+#define GADGET_TUNNEL_PATH   "/api/gadget/tunnel"
+#define GADGET_IDENTITY_PATH "/api/gadget/me"
+
 enum class json_send_status { Pending, Complete, Failed };
 
 // Send at most one complete BodyChunk per loop turn, yielding to RX, tunnel
@@ -852,7 +865,7 @@ static json_send_status send_json_body_chunk(esp_tls_t *tls, ClientSession &sess
     chunk.data = ConstByteSpan(data, prefix_len + n);
     chunk.end_body = last && end_body;
     auto sws = session.StartOutboundBodyChunk(
-        ServiceType::Daemon, CTRL_STREAM_ID, chunk,
+        GADGET_SERVICE, CTRL_STREAM_ID, chunk,
         ByteSpan(svc_scratch, OUT_SVC_SCRATCH),
         ByteSpan(env_scratch, OUT_ENV_SCRATCH));
     if (!sws.ok()) {
@@ -885,10 +898,10 @@ static bool tunnel_open_stream(void *vctx) {
     auto *c = static_cast<tunnel_emit_ctx *>(vctx);
     ApplicationRequestView req;
     req.verb = StringView("POST");
-    req.path = StringView("/link-tunnel");
+    req.path = StringView(GADGET_TUNNEL_PATH);
     req.end_body = false;
     auto sws = c->session->StartOutboundApplicationRequest(
-        ServiceType::Daemon, TUNNEL_STREAM_ID, req,
+        GADGET_SERVICE, TUNNEL_STREAM_ID, req,
         ByteSpan(c->svc_scratch, OUT_SVC_SCRATCH),
         ByteSpan(c->env_scratch, OUT_ENV_SCRATCH));
     if (!sws.ok()) {
@@ -908,7 +921,7 @@ static bool tunnel_send_body(void *vctx, const uint8_t *data, size_t len) {
     chunk.data = ConstByteSpan(data, len);
     chunk.end_body = false;
     auto sws = c->session->StartOutboundBodyChunk(
-        ServiceType::Daemon, TUNNEL_STREAM_ID, chunk,
+        GADGET_SERVICE, TUNNEL_STREAM_ID, chunk,
         ByteSpan(c->svc_scratch, OUT_SVC_SCRATCH),
         ByteSpan(c->env_scratch, OUT_ENV_SCRATCH));
     if (!sws.ok()) {
@@ -1172,7 +1185,7 @@ static bool req_on_frame(const DecodedServiceFrame &) { return false; }
 
 // ---- Agent identity ----------------------------------------------------------
 
-// Reply to GET /identity, collected across the Response and BodyChunk frames.
+// Reply to GET /api/gadget/me, collected across the Response and BodyChunk frames.
 struct identity_fetch {
     bool requested;
     bool done;
@@ -1180,17 +1193,17 @@ struct identity_fetch {
     size_t len;
 };
 
-// Ask the daemon for the agent identity. Returns false only if the transport
+// Ask the VM for the agent's name. Returns false only if the transport
 // failed; a refused request just leaves the name unknown.
 static bool identity_request(esp_tls_t *tls, ClientSession &session,
                              uint8_t *svc_scratch, uint8_t *env_scratch,
                              uint8_t *ws_buf) {
     ApplicationRequestView req;
     req.verb = StringView("GET");
-    req.path = StringView("/identity");
+    req.path = StringView(GADGET_IDENTITY_PATH);
     req.end_body = true;
     auto sws = session.StartOutboundApplicationRequest(
-        ServiceType::Daemon, IDENTITY_STREAM_ID, req,
+        GADGET_SERVICE, IDENTITY_STREAM_ID, req,
         ByteSpan(svc_scratch, OUT_SVC_SCRATCH),
         ByteSpan(env_scratch, OUT_ENV_SCRATCH));
     if (!sws.ok()) {
@@ -1203,10 +1216,10 @@ static bool identity_request(esp_tls_t *tls, ClientSession &session,
 
 static void identity_finish(identity_fetch &f) {
     f.done = true;
-    // The daemon wraps the identity: {"ok":true,"result":{"name":...}}.
+    // The VM wraps the payload: {"ok":true,"result":{"muse_name":...}}.
     cJSON *root = f.body ? cJSON_ParseWithLength(f.body, f.len) : nullptr;
     cJSON *result = root ? cJSON_GetObjectItem(root, "result") : nullptr;
-    cJSON *name = cJSON_GetObjectItem(result, "name");
+    cJSON *name = cJSON_GetObjectItem(result, "muse_name");
     if (cJSON_IsString(name) && name->valuestring && *name->valuestring) {
         ESP_LOGI(TAG, "agent name: %s", name->valuestring);
         if (s_agent_name_cb) s_agent_name_cb(name->valuestring);
@@ -1240,7 +1253,7 @@ static void identity_on_frame(identity_fetch &f, const DecodedServiceFrame &fram
     if (f.done) return;
     if (frame.kind == ServiceFrameKind::Response) {
         if (frame.response.status != 200) {
-            ESP_LOGW(TAG, "server rejected /identity: %d", frame.response.status);
+            ESP_LOGW(TAG, "server rejected " GADGET_IDENTITY_PATH ": %d", frame.response.status);
             free(f.body);
             f.body = nullptr;
             f.done = true;
@@ -1284,6 +1297,12 @@ static void add_register_metadata_string(cJSON **metadata, cJSON *params,
                                          const char *key,
                                          const char *value) {
     if (!value || !value[0]) return;
+    // A control character escapes to six JSON bytes (\u00XX), which
+    // link.register has no room for. Only an SSID, which may hold any byte,
+    // can have one: leave it out rather than fail to register.
+    for (const unsigned char *c = (const unsigned char *)value; *c; c++) {
+        if (*c < 0x20) return;
+    }
     if (!*metadata) {
         *metadata = cJSON_CreateObject();
         if (!*metadata) return;
@@ -1312,10 +1331,11 @@ static char *build_register_json(void) {
     cJSON_AddStringToObject(params, "platform", "esp32");
     const esp_app_desc_t *desc = esp_app_get_description();
     cJSON_AddStringToObject(params, "version", desc ? desc->version : "unknown");
-    cJSON_AddStringToObject(params, "device_family", "link");
-    cJSON_AddStringToObject(params, "model_id", "esp-link");
+    cJSON_AddStringToObject(params, "device_family", "gadget");
+    cJSON_AddStringToObject(params, "model_id", "muse-gadget-ai-passport");
     cJSON_AddBoolToObject(params, "is_wakeup_supported", false);
     cJSON *metadata = nullptr;
+    add_register_metadata_string(&metadata, params, "model_name", "FoloToy AI Passport");
     add_register_metadata_string(&metadata, params, "network_ssid", wifi_ssid);
 
     cJSON *commands = cJSON_CreateObject();
@@ -1812,57 +1832,134 @@ static void reconnect_delay(uint32_t delay_ms) {
 
 // ---- Session loop -----------------------------------------------------------
 
+// A control-stream message cut across BodyChunks, held for its session until
+// the rest arrives. Bytes of one message held at most (the C3 has no PSRAM): one longer is skipped
+// whole (logged), so the stream stays in step.
+static constexpr uint32_t kCtrlRxMaxHeld = 8 * 1024;
+static struct {
+    noise_ctrl_session_generation_t generation;
+    uint8_t head[4];       // a length prefix cut short
+    size_t head_len;
+    uint8_t *body;         // a message cut short: body_have of body_len bytes
+    uint32_t body_len, body_have;
+    uint32_t skip;         // bytes left of a message too long to hold
+} s_ctrl_rx;
+
+// The session ended: free a message it left cut short.
+static void drop_held_control_message(void) {
+    free(s_ctrl_rx.body);
+    s_ctrl_rx = {};
+}
+
 // Process one inbound RX body-chunk message from the server. The Noise layer
 // gives us reassembled service frames; inside is a stream-1 BodyChunk whose
-// data is one or more u32-LE prefixed JSON messages.
+// data carries u32-LE prefixed JSON messages. The stream is bytes: a message
+// may start in one BodyChunk and end in a later one (the Linux client buffers
+// it the same way), so a partial one waits for the rest, for this session
+// only.
 static void process_inbound_body_chunk(
     ConstByteSpan data,
     noise_ctrl_session_generation_t session_generation) {
+    auto &rx = s_ctrl_rx;
+    if (rx.generation != session_generation) {
+        drop_held_control_message();
+        rx.generation = session_generation;
+    }
+    auto handle = [&](const uint8_t *p, uint32_t msg_len) {
+        // Detect the link.register reply (id matches our request) so the
+        // caller can open the tunnel stream only once the server has
+        // recorded this connection's device registration.
+        if (!s_register_acked && s_register_req_id[0]) {
+            cJSON *msg = cJSON_ParseWithLength(
+                reinterpret_cast<const char *>(p), msg_len);
+            if (msg) {
+                cJSON *id = cJSON_GetObjectItem(msg, "id");
+                if (cJSON_IsString(id) && id->valuestring
+                    && strcmp(id->valuestring, s_register_req_id) == 0) {
+                    cJSON *type = cJSON_GetObjectItem(msg, "type");
+                    cJSON *reply = cJSON_GetObjectItem(msg, "result");
+                    cJSON *status = cJSON_GetObjectItem(reply, "status");
+                    cJSON *error = cJSON_GetObjectItem(msg, "error");
+                    s_register_acked = cJSON_IsString(type)
+                        && strcmp(type->valuestring, "res") == 0
+                        && cJSON_IsString(status)
+                        && strcmp(status->valuestring, "registered") == 0
+                        && (!error || cJSON_IsNull(error));
+                    s_heartbeat_registered = s_register_acked;
+                    s_register_rejected = !s_register_acked;
+                    ESP_LOGI(TAG, "link.register response accepted=%d", s_register_acked);
+                }
+                cJSON_Delete(msg);
+            }
+        }
+        handle_invoke_request(reinterpret_cast<const char *>(p), msg_len,
+                              session_generation);
+    };
+    // A message of msg_len bytes whose first bytes come next: held, or
+    // skipped if it can't be.
+    auto start_partial = [&](uint32_t msg_len) {
+        rx.body = msg_len <= kCtrlRxMaxHeld ? static_cast<uint8_t *>(malloc(msg_len)) : nullptr;
+        if (!rx.body) {
+            ESP_LOGW(TAG, "inbound control message of %u bytes too long; skipping it",
+                     (unsigned)msg_len);
+            rx.skip = msg_len;
+            return;
+        }
+        rx.body_len = msg_len;
+        rx.body_have = 0;
+    };
     const uint8_t *p = data.data();
     size_t remaining = data.size();
 
-    while (remaining >= 4) {
-        uint32_t msg_len = static_cast<uint32_t>(p[0])
-                         | (static_cast<uint32_t>(p[1]) << 8)
-                         | (static_cast<uint32_t>(p[2]) << 16)
-                         | (static_cast<uint32_t>(p[3]) << 24);
-        p += 4;
-        remaining -= 4;
-        if (msg_len > remaining) {
-            ESP_LOGW(TAG, "truncated inbound message: want %u, have %u",
-                     (unsigned)msg_len, (unsigned)remaining);
-            break;
+    while (remaining > 0) {
+        if (rx.skip) {
+            size_t n = remaining < rx.skip ? remaining : rx.skip;
+            rx.skip -= static_cast<uint32_t>(n);
+            p += n;
+            remaining -= n;
+            continue;
         }
-        if (msg_len > 0) {
-            // Detect the link.register reply (id matches our request) so the
-            // caller can open the tunnel stream only once the server has
-            // recorded this connection's device registration.
-            if (!s_register_acked && s_register_req_id[0]) {
-                cJSON *msg = cJSON_ParseWithLength(
-                    reinterpret_cast<const char *>(p), msg_len);
-                if (msg) {
-                    cJSON *id = cJSON_GetObjectItem(msg, "id");
-                    if (cJSON_IsString(id) && id->valuestring
-                        && strcmp(id->valuestring, s_register_req_id) == 0) {
-                        cJSON *type = cJSON_GetObjectItem(msg, "type");
-                        cJSON *reply = cJSON_GetObjectItem(msg, "result");
-                        cJSON *status = cJSON_GetObjectItem(reply, "status");
-                        cJSON *error = cJSON_GetObjectItem(msg, "error");
-                        s_register_acked = cJSON_IsString(type)
-                            && strcmp(type->valuestring, "res") == 0
-                            && cJSON_IsString(status)
-                            && strcmp(status->valuestring, "registered") == 0
-                            && (!error || cJSON_IsNull(error));
-                        s_heartbeat_registered = s_register_acked;
-                        s_register_rejected = !s_register_acked;
-                        ESP_LOGI(TAG, "link.register response accepted=%d", s_register_acked);
-                    }
-                    cJSON_Delete(msg);
-                }
+        if (rx.body) {
+            size_t n = rx.body_len - rx.body_have;
+            if (n > remaining) n = remaining;
+            memcpy(rx.body + rx.body_have, p, n);
+            rx.body_have += static_cast<uint32_t>(n);
+            p += n;
+            remaining -= n;
+            if (rx.body_have == rx.body_len) {
+                handle(rx.body, rx.body_len);
+                free(rx.body);
+                rx.body = nullptr;
             }
-            handle_invoke_request(reinterpret_cast<const char *>(p), msg_len,
-                                  session_generation);
+            continue;
         }
+        uint32_t msg_len;
+        if (rx.head_len || remaining < 4) {
+            size_t n = 4 - rx.head_len;
+            if (n > remaining) n = remaining;
+            memcpy(rx.head + rx.head_len, p, n);
+            rx.head_len += n;
+            p += n;
+            remaining -= n;
+            if (rx.head_len < 4) break;
+            rx.head_len = 0;
+            msg_len = static_cast<uint32_t>(rx.head[0])
+                    | (static_cast<uint32_t>(rx.head[1]) << 8)
+                    | (static_cast<uint32_t>(rx.head[2]) << 16)
+                    | (static_cast<uint32_t>(rx.head[3]) << 24);
+        } else {
+            msg_len = static_cast<uint32_t>(p[0])
+                    | (static_cast<uint32_t>(p[1]) << 8)
+                    | (static_cast<uint32_t>(p[2]) << 16)
+                    | (static_cast<uint32_t>(p[3]) << 24);
+            p += 4;
+            remaining -= 4;
+        }
+        if (msg_len > remaining || msg_len > kCtrlRxMaxHeld) {
+            start_partial(msg_len);
+            continue;
+        }
+        if (msg_len > 0) handle(p, msg_len);
         p += msg_len;
         remaining -= msg_len;
     }
@@ -2051,15 +2148,15 @@ static session_result_t run_session(stack_monitor_t *stack) {
         s_session_generation_counter);
     s_session_generation_counter = session_generation;
 
-    // 4. Open POST /link-control stream
+    // 4. Open POST /api/gadget/control stream
     {
         ApplicationRequestView req;
         req.verb = StringView("POST");
-        req.path = StringView("/link-control");
+        req.path = StringView(GADGET_CONTROL_PATH);
         req.end_body = false;
 
         auto open_sws = session.StartOutboundApplicationRequest(
-            ServiceType::Daemon, CTRL_STREAM_ID, req,
+            GADGET_SERVICE, CTRL_STREAM_ID, req,
             ByteSpan(svc_scratch, OUT_SVC_SCRATCH),
             ByteSpan(env_scratch, OUT_ENV_SCRATCH));
         if (!open_sws.ok()) {
@@ -2068,7 +2165,7 @@ static session_result_t run_session(stack_monitor_t *stack) {
             goto cleanup;
         }
         if (!flush_outbound(tls, session, ws_buf)) goto cleanup;
-        ESP_LOGI(TAG, "opened POST /link-control stream");
+        ESP_LOGI(TAG, "opened POST " GADGET_CONTROL_PATH " stream");
     }
 
     // Drain any stale results from previous sessions, including retained JSON.
@@ -2117,6 +2214,7 @@ static session_result_t run_session(stack_monitor_t *stack) {
     // last_rx_us tracks inbound liveness (app frames + keepalive pongs),
     // distinct from last_activity_us which also counts our TX.
     uint64_t last_rx_us = last_activity_us;
+    uint64_t last_ws_ping_us = 0;
     bool heartbeat_sent = false;
     uint64_t last_heartbeat_us = 0;
     const uint64_t registration_started_us = esp_timer_get_time();
@@ -2124,7 +2222,7 @@ static session_result_t run_session(stack_monitor_t *stack) {
 
     // Tunnel data-plane stream, multiplexed on this session. Deferred: it is
     // opened from inside the loop only after the link.register reply arrives
-    // (s_register_acked), because the server authorizes /link-tunnel by checking
+    // (s_register_acked), because the server authorizes /api/gadget/tunnel by checking
     // this connection has a registered device. Opening before the ack races the
     // registration and takes a 403 + slow reopen.
     tunnel_emit_ctx tun_ctx = {tls, &session, svc_scratch, env_scratch, ws_buf};
@@ -2211,6 +2309,11 @@ static session_result_t run_session(stack_monitor_t *stack) {
                     } else {
                         process_inbound_body_chunk(frame.body_chunk.data,
                                                    session_generation);
+                        if (frame.stream_id == CTRL_STREAM_ID && frame.body_chunk.end_body) {
+                            ESP_LOGW(TAG, "server ended the control stream");
+                            error = true;
+                            break;
+                        }
                     }
                 } else if (frame.kind == ServiceFrameKind::Reset) {
                     if (is_tunnel) {
@@ -2229,12 +2332,20 @@ static session_result_t run_session(stack_monitor_t *stack) {
                              frame.response.status, (long long)frame.stream_id);
                     if (frame.response.status != 200) {
                         if (is_tunnel) {
-                            ESP_LOGW(TAG, "server rejected /link-tunnel: %d",
+                            ESP_LOGW(TAG, "server rejected " GADGET_TUNNEL_PATH ": %d",
                                      frame.response.status);
                             noise_tunnel_on_session_down();
                         } else {
-                            ESP_LOGE(TAG, "server rejected /link-control: %d",
+                            ESP_LOGE(TAG, "server rejected " GADGET_CONTROL_PATH ": %d",
                                      frame.response.status);
+                            error = true;
+                            break;
+                        }
+                    } else if (frame.stream_id == CTRL_STREAM_ID) {
+                        // A Response's inline body carries messages too.
+                        process_inbound_body_chunk(frame.response.body, session_generation);
+                        if (frame.response.end_body) {
+                            ESP_LOGW(TAG, "server ended the control stream in its response");
                             error = true;
                             break;
                         }
@@ -2377,16 +2488,28 @@ static session_result_t run_session(stack_monitor_t *stack) {
         // directions see traffic and middlebox idle timers (which drop the
         // idle server→device path otherwise) stay reset. This keeps the whole
         // WebSocket transport alive; Noise session health is checked above.
-        if (!did) {
-            uint64_t idle_us = esp_timer_get_time() - last_activity_us;
-            if (idle_us >= static_cast<uint64_t>(KEEPALIVE_INTERVAL_MS) * 1000) {
+        // Ping when we've sent nothing for the interval, or when nothing has
+        // come back for it even while we keep sending (pong proves the path).
+        {
+            const uint64_t ping_now_us = esp_timer_get_time();
+            const uint64_t interval_us = static_cast<uint64_t>(KEEPALIVE_INTERVAL_MS) * 1000;
+            const uint64_t rx_idle_us = ping_now_us - last_rx_us;
+            if (rx_idle_us >= static_cast<uint64_t>(RX_IDLE_TIMEOUT_MS) * 1000) {
+                ESP_LOGW(TAG, "nothing received for %llus; reconnecting",
+                         (unsigned long long)(rx_idle_us / 1000000));
+                error = true;
+                break;
+            }
+            bool tx_idle = !did && ping_now_us - last_activity_us >= interval_us;
+            bool rx_idle = rx_idle_us >= interval_us && ping_now_us - last_ws_ping_us >= interval_us;
+            if (tx_idle || rx_idle) {
                 if (!ws_send_ping(tls)) {
                     ESP_LOGW(TAG, "keepalive ping failed");
                     error = true;
                     break;
                 }
                 ESP_LOGD(TAG, "keepalive ping sent");
-                last_activity_us = esp_timer_get_time();
+                last_activity_us = last_ws_ping_us = ping_now_us;
                 did = true;
             }
         }
@@ -2411,6 +2534,7 @@ static session_result_t run_session(stack_monitor_t *stack) {
 
 cleanup:
     clear_pending_json_body(control_tx);
+    drop_held_control_message();
     if (!owns_workspace) free(ws_buf);
     free(identity.body);
     if (!owns_workspace) free(rx_buf);
@@ -2489,9 +2613,15 @@ extern "C" void noise_ctrl_set_power_save(bool on) {
     s_power_save = on;
 }
 
+extern "C" void noise_ctrl_set_node_id(const char *node_id) {
+    snprintf(s_node_id, sizeof(s_node_id), "%s", node_id);
+}
+
 extern "C" void noise_ctrl_set_host(const char *host) {
+    bool allowed = muse_server_noise_allowed(host);
+    if (!allowed) ESP_LOGW(TAG, "Noise host not allowed in this build; using the default");
     snprintf(s_noise_host, sizeof(s_noise_host), "%s",
-             host && *host ? host : NOISE_DEFAULT_HOST);
+             allowed && host && *host ? host : NOISE_DEFAULT_HOST);
 }
 
 extern "C" bool noise_ctrl_connect(const char *vm_id, const char *auth_token,

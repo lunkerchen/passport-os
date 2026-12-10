@@ -58,6 +58,7 @@ int main(void) {
     assert(config_set_str("http_proxy", "192.168.1.20:7897"));
     assert(config_set_str("access_token", "fixture_access"));
     assert(config_set_str("refresh_token", "fixture_refresh"));
+    assert(config_set_str("node_id", "gadget-000000") && config_set_str("setup_vm", "vm-1"));
     assert(config_mark_setup_complete() && config_is_provisioned());
     reboot();
     expect("sdk_token", "mgst_test_fixture_only_12345");
@@ -73,6 +74,8 @@ int main(void) {
     assert(config_is_provisioned());
     assert(config_clear_pairing() && !config_is_provisioned());
     reboot();
+    /* Another account never inherits the last one's node id or VM. */
+    assert(!config_get_str("node_id", value, sizeof(value)) && !config_get_str("setup_vm", value, sizeof(value)));
     expect("sdk_token", "mgst_test_fixture_only_12345");
     expect("http_proxy", "192.168.1.20:8080");
     assert(config_clear_setup());

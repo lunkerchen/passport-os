@@ -108,6 +108,7 @@ static int64_t muse_link_req_open(const char *verb,const char *path,const char *
     requests[slot].cb=cb; requests[slot].ctx=ctx; requests[slot].id=++next_id;
     operation(slot ? 3 : 1); return next_id;
 }
+const char *muse_chat_node_id(void) { return "gadget-000000"; }
 static bool muse_link_req_send(int64_t id,const void *data,size_t len,bool end,int wait) {
     (void)wait;
     if(fail_send) { fail_send--; return false; }
@@ -178,6 +179,8 @@ static void correlation(void) {
     for(int i=0;i<5;i++) { char id[10]; snprintf(id,sizeof(id),"other%d",i); final(id,"elsewhere","Other chat"); }
     assert(!s_pending_count); assert_replied("Early reply");
     final("second","parent","Second"); assert_replied("Second");
+    /* A reply refused once stays refused when a later copy names no parent. */
+    final("other0","","Other chat again"); assert_replied("Second");
     final("unparented","","Live"); assert_replied("Live");
     muse_hatch_turn_cancel(); begin(); release();
     final("evicted","note","Too early"); final("other1","elsewhere","Other"); final("other2","elsewhere","Other");
@@ -333,8 +336,12 @@ static void large_whole_rows(void) {
     assert(allocation_attempts==before); assert_replied("Last row");
 }
 static void text_modality(void) {
-    cJSON *text=cJSON_Parse(MUSE_HATCH_NOTE_HEAD MUSE_HATCH_NOTE_TAIL);
+    char body[MUSE_NOTE_HEAD_MAX+sizeof(MUSE_HATCH_NOTE_TAIL)];
+    size_t head=muse_note_head(body,MUSE_NOTE_HEAD_MAX,muse_chat_node_id());
+    assert(head); strcpy(body+head,MUSE_HATCH_NOTE_TAIL);
+    cJSON *text=cJSON_Parse(body);
     assert(text);
+    assert(!strcmp(cJSON_GetObjectItem(text,"node_id")->valuestring,"gadget-000000"));
     assert(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(text,"output_modality")),"text"));
     cJSON_Delete(text);
 }

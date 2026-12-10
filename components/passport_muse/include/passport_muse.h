@@ -29,7 +29,8 @@ int passport_muse_proxy_route_info(char *host, size_t cap, uint16_t *port);
 esp_err_t passport_muse_start(void);
 bool passport_muse_stop(void);
 void passport_muse_key(bool pressed, bool cancel);
-void passport_muse_confirm(void);
+// pressed_at_us: esp_timer time the key went down, 0 if unknown (retries, but never confirms a pairing).
+void passport_muse_confirm(int64_t pressed_at_us);
 // Explicit long-DOWN recovery. Clears only Muse account pairing, preserving
 // SDK token, system Wi-Fi and the user's profile.
 void passport_muse_repair(void);

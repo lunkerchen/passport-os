@@ -29,7 +29,7 @@ bool config_setup_complete(void) { char s[8]; return config_get_str("setup_compl
 bool config_mark_setup_complete(void) { return config_set_str("setup_complete","yes"); }
 bool config_clear_setup_complete(void) { return config_erase_key("setup_complete"); }
 bool config_clear_pairing(void) {
-    const char *keys[]={"access_token","refresh_token","username","api_url_v2","noise_host","setup_complete"};
+    const char *keys[]={"access_token","refresh_token","username","api_url_v2","noise_host","node_id","setup_vm","setup_complete"};
     bool ok=true; for(unsigned i=0;i<sizeof(keys)/sizeof(keys[0]);i++)ok=config_erase_key(keys[i])&&ok;
     return ok;
 }

@@ -6,8 +6,8 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 source = (ROOT / 'components/passport_muse/sdk/noise_control.cpp').read_text()
-start = source.index('            if (!s_register_acked && s_register_req_id[0])')
-register = source[start:source.index('            handle_invoke_request', start)]
+start = source.index('static constexpr uint32_t kCtrlRxMaxHeld')
+register = source[start:source.index("// The session loop's pause after a turn", start)]
 start = source.index('        const uint64_t now_us = esp_timer_get_time();', source.index('static session_result_t run_session'))
 gate = source[start:source.index('        // Once registration is acked', start)]
 prelude = r'''
@@ -37,10 +37,19 @@ static unsigned heap_caps_get_largest_free_block(int){return largest;}
 static void notify_status(const char *s){last_status=s;}
 static void req_set_ready(bool ready){s_connected=ready; connections++;}
 static bool identity_request(int,int,int,int,int){identity_requests++;return true;}
-static void response(const char *text){
-    const uint8_t *p=(const uint8_t*)text; size_t msg_len=strlen(text);
+using noise_ctrl_session_generation_t=unsigned;
+struct ConstByteSpan{const uint8_t *p;size_t n;const uint8_t *data()const{return p;}size_t size()const{return n;}};
+static std::string invoked; static unsigned invokes;
+static void handle_invoke_request(const char *p,size_t n,unsigned){invoked.assign(p,n);invokes++;}
 '''
 checks = r'''
+static std::string framed(const std::string &m){
+    std::string out; for(int i=0;i<4;i++)out+=char(m.size()>>(8*i)); return out+m;
+}
+static void feed(const std::string &s,unsigned generation=1){
+    process_inbound_body_chunk({(const uint8_t*)s.data(),s.size()},generation);
+}
+static void response(const char *text){feed(framed(text));}
 static void reset(){
     free(identity.body); identity={}; now=registration_started_us=identity_started_us=0;
     s_register_acked=s_register_rejected=s_heartbeat_registered=s_connected=false;
@@ -70,11 +79,26 @@ int main(){
     reset(); SHOW_AGENT_NAME=false; response(ok); assert(!tick() && s_connected && !identity_requests);
     reset(); response(ok); tick(); identity.done=true; assert(!tick() && s_connected);
     reset(); response("broken JSON"); assert(!s_connected && !s_register_acked);
+    /* Messages are a byte stream: cut anywhere, two in a row stay in step. */
+    const std::string two=framed(ok)+framed("second");
+    for(size_t cut=0;cut<=two.size();cut++){
+        reset(); invokes=0; feed(two.substr(0,cut)); feed(two.substr(cut));
+        assert(s_register_acked && invokes==2 && invoked=="second");
+    }
+    reset(); invokes=0; for(char c:two)feed(std::string(1,c)); assert(s_register_acked && invokes==2);
+    /* One too long to hold is skipped whole; the next is still read. */
+    reset(); invokes=0; std::string big=framed(std::string(9001,'x')); feed(big.substr(0,100));
+    assert(!s_ctrl_rx.body); feed(big.substr(100)+framed("after")); assert(invokes==1 && invoked=="after");
+    invokes=0; feed(big+framed("whole")); assert(invokes==1 && invoked=="whole");
+    /* A message cut short never joins another session's bytes. */
+    invokes=0; feed(framed("abandoned").substr(0,8),1); feed(framed("fresh"),2);
+    assert(invokes==1 && invoked=="fresh");
+    feed(framed("held").substr(0,6),2); drop_held_control_message(); assert(!s_ctrl_rx.body);
 }
 '''
 with tempfile.TemporaryDirectory() as tmp:
     path = Path(tmp) / 'readiness.cpp'
-    path.write_text(prelude + register + '}\nstatic bool tick(){bool error=false;do{\n' + gate + '\n}while(false);return error;}\n' + checks)
+    path.write_text(prelude + register + '\nstatic bool tick(){bool error=false;do{\n' + gate + '\n}while(false);return error;}\n' + checks)
     cjson = Path(os.environ.get('IDF_PATH', '/opt/esp-idf')) / 'components/json/cJSON'
     subprocess.run(['c++', '-std=c++17', '-Wall', '-Wextra', '-Werror', '-fsanitize=address,undefined',
                     '-I', str(cjson), str(path), str(cjson / 'cJSON.c'), '-o', str(path.with_suffix(''))], check=True)

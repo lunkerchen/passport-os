@@ -20,7 +20,7 @@ prelude = r'''
 static const char *s_session_id_b64="session";
 static uint8_t s_rx_key[32], scratch[3075];
 static uint64_t s_rx_counter;
-static bool locked, expired, available=true, fail_alloc, fail_base64, fail_auth;
+static bool locked, expired, available=true, fail_alloc, fail_base64, fail_auth, nul_inside;
 static unsigned resets, allocations, frees, decrypts;
 static void lock_take(void) { assert(!locked); locked=true; }
 static void lock_give(void) { assert(locked); locked=false; }
@@ -49,7 +49,7 @@ static bool aes_gcm_decrypt(const uint8_t *key,const uint8_t *cipher,size_t n,
     (void)key;(void)tag;(void)direction;(void)counter;
     // In place: the AES DMA must not see a heap buffer that may be RTC memory.
     assert(locked && cipher==scratch && plain==scratch && cipher[0]==0xa5);
-    decrypts++;memset(plain,'x',n);return !fail_auth;
+    decrypts++;memset(plain,'x',n);if(nul_inside)plain[n/2]=0;return !fail_auth;
 }
 #define malloc test_malloc
 #define free test_free
@@ -75,6 +75,7 @@ int main(void) {
     s_rx_counter=0;fail_alloc=true;run(r,false);fail_alloc=false;
     fail_base64=true;run(r,false);fail_base64=false;
     fail_auth=true;run(r,false);fail_auth=false;
+    nul_inside=true;run(r,false);nul_inside=false;
     available=false;run(r,false);available=true;
     expired=true;run(r,false);expired=false;
     unsigned before=allocations;

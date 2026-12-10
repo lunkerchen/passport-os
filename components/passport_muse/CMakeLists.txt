@@ -9,7 +9,7 @@ idf_component_register(
     PRIV_INCLUDE_DIRS "compat" "sdk" "${CMAKE_CURRENT_BINARY_DIR}"
     REQUIRES bsp esp-wifi-connect json nvs_flash
     PRIV_REQUIRES bt esp_wifi esp_timer esp-tls esp_http_client mbedtls
-                  noise_core esp_app_format esp_driver_gpio efuse)
+                  noise_core secure_random esp_app_format esp_driver_gpio efuse)
 target_compile_features(${COMPONENT_LIB} PRIVATE cxx_std_17)
 target_link_libraries(${COMPONENT_LIB} INTERFACE
     "-Wl,--wrap=esp_mbedtls_mem_calloc" "-Wl,--wrap=esp_mbedtls_mem_free")
