@@ -194,8 +194,10 @@ static void button_task(void *arg) {
             long_sent = true;
         }
 
-        // Keep short taps detectable while the panel is off: three 50 ms
-        // samples would otherwise miss a normal 80-100 ms waking press.
+        // 亮屏(或可能正按著键)时保持 20 ms 采样:三个 50 ms 样点会漏掉正常的
+        // 80-100 ms 短按。息屏且手已放开才阻塞到有边沿为止,把 50 Hz 唤醒让给
+        // light sleep。candidate 也要一起判:按下后没有新的下降沿,若此时去睡
+        // 就得等 1 s 超时才会取到第二个样点,3 次去抖会拖成 2 s。
         vTaskDelay(pdMS_TO_TICKS(20));
     }
 }
@@ -279,6 +281,9 @@ static void handle_serial_command(int c) {
     } else if (c == 'v') {
         bsp_battery_poll();
         bsp_battery_log_status();
+        // 按键 ADC 现况:熄屏待机改由 GPIO0 边沿唤醒,这里留一行原始读数,
+        // 排障时按住键再发 'v' 就能区分"读不到电压"和"事件没送出去"。
+        ESP_LOGI(TAG, "Button ADC: mv=%d", bsp_button_read_mv());
         app_registry_log_display_state();
         ui_sfx_log_diagnostics();
         bsp_memory_dump();
