@@ -140,24 +140,25 @@ uint32_t home_weather_version(void) {
     return v;
 }
 
+// Simplified on purpose: Xiaozhi also receives it. Labels convert it.
 const char *home_weather_code_text(uint16_t code) {
     // 短语只由 buddy 字体已有的字组成(雨雪雾雷冰雹晴阴多云大小中等均已验证)
     if (code == 0 || code == 1) return "晴";
-    if (code == 2) return "多雲";
-    if (code == 3) return "陰";
-    if (code == 45 || code == 48) return "霧";
+    if (code == 2) return "多云";
+    if (code == 3) return "阴";
+    if (code == 45 || code == 48) return "雾";
     if (code >= 51 && code <= 55) return "毛毛雨";
-    if (code == 56 || code == 57) return "凍雨";
+    if (code == 56 || code == 57) return "冻雨";
     if (code == 61) return "小雨";
     if (code == 63) return "中雨";
     if (code == 65) return "大雨";
-    if (code == 66 || code == 67) return "凍雨";
+    if (code == 66 || code == 67) return "冻雨";
     if (code == 71 || code == 77) return "小雪";
     if (code == 73) return "中雪";
     if (code == 75) return "大雪";
-    if (code == 80 || code == 81) return "陣雨";
-    if (code == 82) return "強陣雨";
-    if (code == 85 || code == 86) return "陣雪";
+    if (code == 80 || code == 81) return "阵雨";
+    if (code == 82) return "强阵雨";
+    if (code == 85 || code == 86) return "阵雪";
     if (code == 95) return "雷雨";
     if (code == 96 || code == 99) return "雷雨冰雹";
     return "未知";

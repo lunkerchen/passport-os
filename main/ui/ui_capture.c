@@ -220,4 +220,3 @@ void ui_capture_perf_probe(void) {
     }
     for (unsigned i = 0; i < 4; ++i) lv_display_remove_event_cb_with_user_data(disp, probe_event, NULL);
 }
-

@@ -15,14 +15,15 @@ uint32_t ui_theme_portrait_theme_color(ui_theme_t theme, uint8_t level)
     return s_portrait_theme_palettes[theme][level > 3 ? 3 : level];
 }
 
+// Simplified on purpose: Xiaozhi also receives it. Displays convert it.
 const char *ui_theme_name(ui_theme_t theme)
 {
     switch (theme) {
-        case UI_THEME_TRAVEL: return "旅行儀器";
+        case UI_THEME_TRAVEL: return "旅行仪器";
         case UI_THEME_PLAYFUL: return "像素白";
         case UI_THEME_NEON: return "霓虹黑";
         case UI_THEME_STUDIO: return "曜石工坊";
-        default: return "經典綠";
+        default: return "经典绿";
     }
 }
 

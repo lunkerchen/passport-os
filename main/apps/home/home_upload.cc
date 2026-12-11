@@ -7,6 +7,7 @@
 #include "wifi_manager.h"
 #include "passport_muse.h"
 #include "ui/ui_palette.h"
+#include "ui/zh_tw_display.h"
 
 #include <cJSON.h>
 #include <cstdio>
@@ -136,7 +137,10 @@ static esp_err_t handler_profile_get(httpd_req_t *req) {
         const ui_portrait_style_t style = ui_portrait_style_get(index);
         cJSON *entry = cJSON_CreateObject();
         cJSON_AddNumberToObject(entry, "id", style.id);
-        cJSON_AddStringToObject(entry, "label", style.label);
+        // The phone page has no glyph conversion of its own.
+        std::string label(style.label);
+        zh_tw_convert(style.label, label.data());
+        cJSON_AddStringToObject(entry, "label", label.c_str());
         cJSON *colors = cJSON_AddArrayToObject(entry, "palette");
         for (uint8_t level = 0; level < 4; ++level)
             cJSON_AddItemToArray(colors, cJSON_CreateNumber(style.palette[level]));

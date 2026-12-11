@@ -106,6 +106,7 @@ int main(int argc,char **argv) {
         const uint32_t stamp=weather.updated_at;
         home_weather_init();assert(home_weather_get(&weather)&&weather.updated_at==stamp);
         char age[24];
+        assert(!strcmp(home_weather_code_text(2),"多云")); /* sent to Xiaozhi */
         home_weather_age_text(stamp,stamp+30,age,sizeof(age));assert(!strcmp(age,"剛剛"));
         home_weather_age_text(stamp,stamp+25*60,age,sizeof(age));assert(!strcmp(age,"25分鐘前"));
         home_weather_age_text(stamp,stamp+3*3600+5,age,sizeof(age));assert(!strcmp(age,"3小時前"));

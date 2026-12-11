@@ -22,6 +22,7 @@ int main(void)
         assert(style.label[0] != '\0');
         if (index == 0) {
             assert(!strcmp(style.label, "原圖"));
+            assert(!strcmp(ui_theme_name(UI_THEME_CLASSIC), "经典绿")); // sent to Xiaozhi
             continue;
         }
         const ui_theme_t theme = (ui_theme_t)(index - 1);
