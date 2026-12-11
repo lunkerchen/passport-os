@@ -2,7 +2,7 @@
 
 [文件目錄](index.md) · [安裝與分割區](INSTALL.zh-TW.md) · [第三方資源](THIRD-PARTY-zh-TW.md)
 
-本 fork 以 Passport OS `0.2.0-rc.56` 為基礎，版本字串是 `0.2.0-rc.56-tw-best989`。建置使用 **ESP-IDF 5.5.3**；不要因其他 ESP32 專案改用新版 SDK，就直接替換這個專案的依賴。
+本 fork 以 Passport OS `0.2.0-rc.63` 為基礎，版本字串是 `0.2.0-rc.63-tw`。建置使用 **ESP-IDF 5.5.3**；不要因其他 ESP32 專案改用新版 SDK，就直接替換這個專案的依賴。
 
 ## 程式入口與目錄
 
@@ -59,6 +59,8 @@ bash tools/validate.sh --firmware
 
 單字元轉換表來自 OpenCC `s2twp`，只涵蓋這份表的 CJK 映射，不等同完整語意翻譯。字型同樣是子集，使用者輸入任意罕用字時仍可能缺字。
 
+Flash 容不下繁簡兩套字形，所以簡體字形被取代，不是並存：沒有經過轉換的簡體字會顯示成缺字方塊。`tools/generate_zhtw_fonts.py --check` 檢查所有介面文字與 `tools/zhtw_body_charset.txt` 都有字形，並已納入 `tools/test-host.sh`。
+
 一般建置使用追蹤的 C 字型檔，不需要重新下載原字型。更改中文文案或轉換規則後，準備 Node.js／npm 與 `uv`：
 
 ```bash
@@ -66,7 +68,7 @@ uv run --with opencc-python-reimplemented==0.1.7 python tools/generate_zhtw_glyp
 uv run --with opencc-python-reimplemented==0.1.7 python tools/generate_zhtw_fonts.py
 ```
 
-第二條命令下載思源黑體 TC 到忽略的 `.cache/fonts/`，驗證 SHA256，再用 `lv_font_conv@1.5.3` 產生字型。生成工具保留既有字元和必要回退字型；原字型校驗不符時會停止。來源與授權見[第三方資源說明](THIRD-PARTY-zh-TW.md)。
+第二條命令下載思源黑體 TC 到忽略的 `.cache/fonts/`，驗證 SHA256，再用 `lv_font_conv@1.5.3` 產生字型。原字型校驗不符時會停止。來源與授權見[第三方資源說明](THIRD-PARTY-zh-TW.md)。
 
 ## 彩色頭像格式與儲存
 
@@ -76,13 +78,14 @@ uv run --with opencc-python-reimplemented==0.1.7 python tools/generate_zhtw_font
 | --- | --- |
 | 舊 1bpp／2bpp | 讀取舊版單色人像 |
 | `PT35` | 預設模式、2bpp 亮度與獨立可見遮罩 |
-| `PC38` | 8-byte 標頭、256 筆 BGRA 調色盤、96 × 138 個 8-bit 色彩索引 |
+| `PT36` | 主題風格，2bpp 亮度、遮罩與色彩索引 |
+| `PT37` | 「原圖」風格，8-byte 標頭、96 × 138 RGB565（小端序）與 1bpp 遮罩，共 **28,160 bytes** |
 
-`PC38` 調色盤索引 0 透明，1–255 為不透明色彩，總長度為 **14,280 bytes**。標頭 byte 5 保存顯示方式：0 為彩色，1 為主題單色。兩種模式都保留同一份原始 BGRA 調色盤與色彩索引，單色只轉換首頁顯示副本。
+`PT37` 標頭 byte 4 保存顯示方式：0 為彩色，1 為主題單色。儲存的像素一律是彩色，單色只轉換首頁顯示副本。rc.56 版的 `PC38` 已移除，讀到時顯示預設圖。
 
-手機設定頁會讀取既有頭像，以相同亮度公式預覽單色效果。只有完成儲存才寫回顯示標記；讀取失敗不應改寫原頭像，較晚回傳的舊資料也不能覆蓋使用者剛選的新照片。舊版韌體不接受 byte 5 為 1 的格式，降級前應先切回彩色並儲存。
+手機設定頁會讀取既有頭像，以相同亮度公式預覽單色效果。只有完成儲存才寫回顯示標記；讀取失敗不應改寫原頭像，較晚回傳的舊資料也不能覆蓋使用者剛選的新照片。上游韌體不接受 byte 4 為 1 的 `PT37`。
 
-上傳串流寫入非現用的 a／b 檔案，完成長度與標頭／調色盤驗證後，才提交 NVS 指標。中斷或驗證失敗不能讓未完成檔案取代目前頭像。修改格式時，同時更新上傳處理、讀取容量、首頁配置／釋放及舊格式相容測試。
+上傳串流寫入非現用的 a／b 檔案，完成長度與標頭驗證後，才提交 NVS 指標。中斷或驗證失敗不能讓未完成檔案取代目前頭像。修改格式時，同時更新上傳處理、讀取容量、首頁配置／釋放及舊格式相容測試。
 
 個人簽名、照片或 Wi-Fi 密碼不是建置設定；不要硬編碼進程式來達成個人化。
 
@@ -101,8 +104,8 @@ python3 tools/check_repo.py --firmware-fork
 python3 tests/test_zh_tw_display.py
 node tests/test_portrait_pixels.js
 node tests/test_portrait_mode_page.js
-python3 tests/test_portrait_modes.py
-python3 tests/test_color_portrait_storage.py
+python3 tests/test_card_gallery.py
+python3 tools/generate_zhtw_fonts.py --check
 python3 tests/test_avatar_upload.py
 python3 tests/test_home_portrait_lifecycle.py
 python3 tests/test_radio_source.py
@@ -113,25 +116,15 @@ c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -Imain tests/t
 | 測試 | 主要證據 |
 | --- | --- |
 | `test_zh_tw_display.py` | UTF-8、來源不變、靜態字串生命週期、空值與配置失敗 |
-| `test_portrait_pixels.js` | 色彩保留、透明度、調色盤容量、單色／彩色切換與舊圖預覽 |
+| `test_portrait_pixels.js` | 各風格的像素封裝、遮罩與亮度 |
 | `test_portrait_mode_page.js` | 不重新選檔的儲存／讀回流程、失敗保留與延遲回應保護 |
-| `test_portrait_modes.py` | 實際首頁繪圖函式的色彩往返、預覽亮度一致性與來源保留 |
-| `test_color_portrait_storage.py` | 原子提交、舊格式／彩色往返、短緩衝與毀損資料回復 |
+| `test_card_gallery.py` | 各頭像格式讀寫、`PT37` 單色顯示且來源不變、毀損資料拒絕 |
 | `test_avatar_upload.py` | 分段上傳、暫時逾時、斷線、認證與儲存失敗 |
 | `test_home_portrait_lifecycle.py` | 配置失敗、格式切換、快取與記憶體釋放 |
 | `test_radio_source.py` | HLS 重新導向、分段、刷新、取消、清理與錯誤回應 |
 | `test_radio_hls.cc` | 滑動視窗、音訊變體、較高位元率與影片拒絕 |
 
 這份清單是針對本 fork 變更的檢查，不取代所有上游測試。上游 `tools/test-host.sh` 在 macOS Clang 有既有 `-Wnon-c-typedef-for-linkage` 錯誤，部分連結指令也使用 Linux 專用選項；因此本版沒有宣稱 macOS 上的完整套件通過。Linux／CI 應依其實際輸出判定，不把本機摘要當成 GitHub Actions 綠燈。
-
-另可執行瀏覽器流程測試（需要 Playwright 及 Chromium，macOS 已有 Google Chrome 時會優先使用它）：
-
-```bash
-uv run --with playwright playwright install chromium
-uv run --with playwright python tests/test_portrait_mode_browser.py
-```
-
-這項測試以模擬裝置 API 操作實際手機頁面，驗證未選擇新照片時的切換、儲存、重新開頁及舊圖限制，不會操作實際裝置。
 
 ## 實機驗證與發布紀錄
 

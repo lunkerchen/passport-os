@@ -7,6 +7,8 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'tools'))
+from generate_zhtw_fonts import display  # labels are converted before drawing
 subprocess.run([sys.executable, 'tools/generate_city_catalog.py', '--check'], cwd=ROOT, check=True)
 raw = gzip.decompress((ROOT / 'main/apps/home/cities.json.gz').read_bytes())
 rows = json.loads(raw)
@@ -19,7 +21,7 @@ for key, maximum in ((1,47),(4,31),(5,47)):
 assert all(-90 <= r[2] <= 90 and -180 <= r[3] <= 180 for r in rows)
 glyphs = {int(c,16) for c in re.findall(r'/\* U\+([0-9A-Fa-f]{4,6})',
                                      (ROOT/'main/fonts/buddy_font_16.c').read_text('utf-8'))}
-missing = {c for r in rows for c in r[1]+r[4]+r[5] if ord(c) not in glyphs}
+missing = {c for r in rows for c in display(r[1]+r[4]+r[5]) if ord(c) not in glyphs}
 assert not missing, f'missing city glyphs: {missing}'
 zhuhai = next(r for r in rows if r[1]=='珠海' and r[4]=='广东')
 assert zhuhai[2:4] == [22.2707,113.5767] and zhuhai[5]=='珠海'

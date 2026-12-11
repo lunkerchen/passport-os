@@ -21,6 +21,7 @@ static bool fail_air_http;
 static int air_http_status=200;
 static int64_t now_us;
 static bool stalled_request,cancel_on_delay,incomplete_body;
+static const char *stall_host;
 int64_t esp_timer_get_time(void) { return now_us; }
 void vTaskDelay(unsigned ticks) { now_us+=(int64_t)ticks*1000;if(cancel_on_delay){cancel_on_delay=false;home_weather_cancel_requests();} }
 static home_profile_t zhuhai;
@@ -67,7 +68,7 @@ esp_http_client_handle_t esp_http_client_init(const esp_http_client_config_t *c)
 int esp_http_client_get_status_code(esp_http_client_handle_t c) { return c->air?air_http_status:200; }
 esp_err_t esp_http_client_perform(esp_http_client_handle_t c) {
     if(fail_http||(c->air&&fail_air_http))return ESP_FAIL;
-    if(stalled_request)return ESP_ERR_HTTP_EAGAIN;
+    if(stalled_request||(stall_host&&strstr(c->config.url,stall_host)))return ESP_ERR_HTTP_EAGAIN;
     if(!c->connected){
         c->connected=true;esp_http_client_event_t connected={.event_id=HTTP_EVENT_ON_CONNECTED,.user_data=c->config.user_data,.client=c};
         assert(c->config.event_handler(&connected)==ESP_OK);assert(c->config.timeout_ms==500);
@@ -93,7 +94,7 @@ int main(int argc,char **argv) {
         assert(!home_profile_coordinates_valid(*p,"113.6"));
     assert(!home_profile_coordinates_valid("22",""));
     home_profile_init();home_weather_init();home_weather_t weather;assert(!home_weather_get(&weather));
-    strcpy(zhuhai.city,"珠海");strcpy(zhuhai.region,"广东");strcpy(zhuhai.radio_city,"珠海");strcpy(zhuhai.country_code,"CN");
+    strcpy(zhuhai.city,"珠海");strcpy(zhuhai.region,"廣東");strcpy(zhuhai.radio_city,"珠海");strcpy(zhuhai.country_code,"CN");
     strcpy(zhuhai.lat,"22.2707");strcpy(zhuhai.lon,"113.5767");
     assert(home_profile_set_text(&zhuhai)==ESP_OK);
     assert(home_weather_refresh(zhuhai.lat,zhuhai.lon)==ESP_OK);
@@ -105,13 +106,13 @@ int main(int argc,char **argv) {
         const uint32_t stamp=weather.updated_at;
         home_weather_init();assert(home_weather_get(&weather)&&weather.updated_at==stamp);
         char age[24];
-        home_weather_age_text(stamp,stamp+30,age,sizeof(age));assert(!strcmp(age,"刚刚"));
-        home_weather_age_text(stamp,stamp+25*60,age,sizeof(age));assert(!strcmp(age,"25分钟前"));
-        home_weather_age_text(stamp,stamp+3*3600+5,age,sizeof(age));assert(!strcmp(age,"3小时前"));
+        home_weather_age_text(stamp,stamp+30,age,sizeof(age));assert(!strcmp(age,"剛剛"));
+        home_weather_age_text(stamp,stamp+25*60,age,sizeof(age));assert(!strcmp(age,"25分鐘前"));
+        home_weather_age_text(stamp,stamp+3*3600+5,age,sizeof(age));assert(!strcmp(age,"3小時前"));
         home_weather_age_text(stamp,stamp+2*86400,age,sizeof(age));assert(!strcmp(age,"2天前"));
-        home_weather_age_text(0,stamp,age,sizeof(age));assert(!strcmp(age,"离线数据"));
-        home_weather_age_text(stamp,0,age,sizeof(age));assert(!strcmp(age,"离线数据"));
-        home_weather_age_text(stamp,stamp-100,age,sizeof(age));assert(!strcmp(age,"刚刚"));
+        home_weather_age_text(0,stamp,age,sizeof(age));assert(!strcmp(age,"離線資料"));
+        home_weather_age_text(stamp,0,age,sizeof(age));assert(!strcmp(age,"離線資料"));
+        home_weather_age_text(stamp,stamp-100,age,sizeof(age));assert(!strcmp(age,"剛剛"));
     }
     // The device follows the city's UTC offset (India +5:30); junk offsets are ignored.
     weather_response="{\"utc_offset_seconds\":19800,\"current\":{\"temperature_2m\":30,\"weather_code\":0,\"relative_humidity_2m\":50,\"wind_speed_10m\":5,\"wind_direction_10m\":90}}";
@@ -186,9 +187,28 @@ int main(int argc,char **argv) {
     char tiny[4];home_air_quality_label(true,tiny,sizeof(tiny));assert(tiny[3]==0);
     air_response=good_air;
     incomplete_body=true;assert(home_air_quality_refresh(zhuhai.lat,zhuhai.lon)==ESP_FAIL);assert(!home_air_quality_get(&air));incomplete_body=false;
-    stalled_request=true;int64_t start=now_us;assert(home_air_quality_refresh(zhuhai.lat,zhuhai.lon)==ESP_FAIL);assert(now_us-start==15000000&&http_active==0);
+    stalled_request=true;int64_t start=now_us;assert(home_air_quality_refresh(zhuhai.lat,zhuhai.lon)==ESP_FAIL);assert(now_us-start==30000000&&http_active==0);
     cancel_on_delay=true;start=now_us;assert(home_air_quality_refresh(zhuhai.lat,zhuhai.lon)==ESP_FAIL);assert(now_us-start==20000&&http_active==0);
     before=http_count;assert(home_weather_refresh(zhuhai.lat,zhuhai.lon)==ESP_FAIL);assert(http_count==before && "cancelled weather must not create a client");
+    home_weather_allow_requests();stalled_request=false;
+    // A geo-DNS weather node that never connects must not hide the weather:
+    // each host gets half of the budget, and the working host is tried first next time.
+    stall_host="//api.open-meteo.com/";before=http_count;start=now_us;
+    assert(home_weather_refresh(zhuhai.lat,zhuhai.lon)==ESP_OK);
+    assert(http_count==before+2&&now_us-start>=15000000&&now_us-start<16000000&&http_active==0);
+    assert(strstr(last_url,"https://historical-forecast-api.open-meteo.com/v1/forecast?latitude=22.2707&longitude=113.5767&current="));
+    before=http_count;assert(home_weather_refresh(zhuhai.lat,zhuhai.lon)==ESP_OK);
+    assert(http_count==before+1&&strstr(last_url,"//historical-forecast-api.open-meteo.com/"));
+    stall_host="//historical-forecast-api.open-meteo.com/";before=http_count;
+    assert(home_weather_refresh(zhuhai.lat,zhuhai.lon)==ESP_OK);
+    assert(http_count==before+2&&strstr(last_url,"//api.open-meteo.com/"));
+    stall_host=NULL;
+    stalled_request=true;before=http_count;start=now_us;
+    assert(home_weather_refresh(zhuhai.lat,zhuhai.lon)==ESP_FAIL);
+    assert(http_count==before+2&&now_us-start==30000000&&http_active==0);
+    // Leaving Home during the first host must not start the fallback.
+    cancel_on_delay=true;before=http_count;
+    assert(home_weather_refresh(zhuhai.lat,zhuhai.lon)==ESP_FAIL&&http_count==before+1&&http_active==0);
     home_weather_allow_requests();stalled_request=false;
     assert(home_profile_set_text(&beijing)==ESP_OK);switch_city=true;
     assert(home_air_quality_refresh(beijing.lat,beijing.lon)==ESP_OK);assert(!home_air_quality_get(&air));

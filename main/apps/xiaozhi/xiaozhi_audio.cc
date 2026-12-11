@@ -1,7 +1,9 @@
 #include "apps/xiaozhi/xiaozhi_audio.h"
 #include "apps/xiaozhi/opus_decoder_storage.h"
+#include "apps/xiaozhi/xiaozhi_level.h"
 #include "bsp_audio.h"
 #include "audio_workspace.h"
+#include "speaker_dsp.h"
 #include "encoder/impl/esp_opus_enc.h"
 #include <esp_log.h>
 #include <esp_heap_caps.h>
@@ -17,6 +19,14 @@ namespace xiaozhi {
 
 namespace {
 std::atomic<bool> s_cancel_requested{false};
+// One atomic snapshot: low byte = level, upper 24 bits = FreeRTOS tick timestamp.
+// Wrap-safe expiry also handles starvation and blocked I2S without UI callbacks.
+std::atomic<uint32_t> s_visual_level{0};
+uint32_t visual_time() { return xTaskGetTickCount() & 0xFFFFFFu; }
+void publish_level(const uint8_t *pcm, size_t bytes, unsigned gain = 100) {
+    const uint8_t level = face::pcm_level(reinterpret_cast<const int16_t *>(pcm), bytes / 2, gain);
+    s_visual_level.store((visual_time() << 8) | level, std::memory_order_relaxed);
+}
 constexpr int kEncodeRate = 16000;      // 编码固定 16kHz（与官方固件一致）
 constexpr int kChannels = 1;
 constexpr int kBitsPerSample = 16;
@@ -25,12 +35,11 @@ constexpr int kBitsPerSample = 16;
 constexpr uint32_t kWorkIdleTimeoutMs = 1500;
 constexpr uint32_t kPlaybackDrainTimeoutMs = 2000;
 constexpr uint32_t kPlaybackAbortTimeoutMs = 800;
-constexpr uint32_t kPlaybackEnqueueWaitMs = 300;
+constexpr uint32_t kPlaybackEnqueueWaitMs = 1000;
 
-// 小智的 TTS 包由 WebSocket 突发下发。没有预缓冲时，网络任务稍有抖动，60ms
-// PCM 播完后 I2S 就会短暂断粮，听起来像连续的电流爆音。先积累 3 帧（约 180ms）
-// 再开播；若中途耗尽，也重新积累，宁可有很短的停顿，不把断续噪声送进功放。
-constexpr size_t kPlaybackPrebufferFrames = 3;
+// 小智的 TTS 包由 WebSocket 突发下发。先积累 4 帧（约 240ms）再开播，
+// 降低单核调度与 Wi-Fi 抖动造成的短暂断流概率。
+constexpr size_t kPlaybackPrebufferFrames = 4;
 
 // TTS follows the user's master volume without a hidden 70% ceiling. Recording
 // and idle paths still request 0%, which the BSP now applies as a real mute.
@@ -166,6 +175,13 @@ AudioService &AudioService::GetInstance() {
 
 void AudioService::RequestStop() {
     s_cancel_requested.store(true);
+    s_visual_level.store(0, std::memory_order_relaxed);
+}
+
+uint8_t AudioService::VisualLevel() {
+    if (s_cancel_requested.load()) return 0;
+    const uint32_t snapshot = s_visual_level.load(std::memory_order_relaxed);
+    return ((visual_time() - (snapshot >> 8)) & 0xFFFFFFu) <= pdMS_TO_TICKS(180) ? snapshot & 0xFFu : 0;
 }
 
 AudioService::AudioService() {
@@ -252,7 +268,7 @@ esp_err_t AudioService::Init() {
     work_ = Work::Idle;
     // Only the small rings remain deferred until TLS hello. PCM/Opus scratch
     // stays shared and the proven 22 KiB audio stack is unchanged.
-    worker_task_ = xTaskCreateStatic(WorkerEntry, "xzg_audio", kWorkerStack, this, 5,
+    worker_task_ = xTaskCreateStatic(WorkerEntry, "xzg_audio", kWorkerStack, this, 6,
                                       worker_stack_, &worker_tcb_);
     if (worker_task_ == nullptr) return fail_init();
     ESP_LOGI(TAG, "Audio service ready: shared scratch, stack=%u free=%u largest=%u",
@@ -487,6 +503,7 @@ bool AudioService::StartRecording() {
 
     while (xSemaphoreTake(work_idle_, 0) == pdTRUE) { }
     is_recording_ = true;
+    s_visual_level.store(0, std::memory_order_relaxed);
     work_ = Work::Record;
     xSemaphoreGive(work_signal_);
 
@@ -507,6 +524,7 @@ void AudioService::StopRecording() {
     }
 
     is_recording_ = false;                 // 录音循环的唯一退出条件
+    s_visual_level.store(0, std::memory_order_relaxed);
     const bool idle = (work_ != Work::Record) || WaitWorkIdle(kWorkIdleTimeoutMs, "StopRecording");
 
     // Keep the encoder for another recording turn. Playback can close its small
@@ -529,10 +547,12 @@ void AudioService::RecordSection() {
         // bsp_audio_read 是 portMAX_DELAY 阻塞读（见 bsp_audio.h）；正常 60ms 一块
         // 必然返回，因此 is_recording_ 的检查点足够密集。
         if (bsp_audio_read(pcm_scratch_, kEncPcmFrameBytes) != ESP_OK) {
+            s_visual_level.store(0, std::memory_order_relaxed);
             vTaskDelay(pdMS_TO_TICKS(10));
             continue;
         }
         if (!is_recording_ || opus_enc_handle_ == nullptr) break;
+        publish_level(pcm_scratch_, kEncPcmFrameBytes);
 
         esp_audio_enc_in_frame_t in_f = {};
         in_f.buffer = pcm_scratch_;
@@ -674,6 +694,7 @@ bool AudioService::StartPlayback() {
     play_stop_ = false;
     play_drain_ = false;
     is_playing_ = true;
+    s_visual_level.store(0, std::memory_order_relaxed);
     xSemaphoreGive(work_signal_);
 
     ESP_LOGI(TAG, "Playback started: Opus %dHz (native). free=%u", playback_rate_,
@@ -729,6 +750,7 @@ void AudioService::StopPlayback() {
 }
 
 void AudioService::AbortPlayback() {
+    s_visual_level.store(0, std::memory_order_relaxed);
     if (lifecycle_lock_ == nullptr) return;
     xSemaphoreTakeRecursive(lifecycle_lock_, portMAX_DELAY);
     if (work_ != Work::Play) {
@@ -757,13 +779,17 @@ void AudioService::AbortPlayback() {
 void AudioService::PlaySection() {
     bool primed = false;
     bool format_logged = false;
-    uint32_t starve_ticks = 0;
+    TickType_t starved_since = 0;
+    // Same high-pass + limiter as music: the reply volume is the master
+    // volume, and its +6 dB top step would otherwise clip loud TTS peaks.
+    SpeakerDsp dsp;
     while (!play_stop_ && !s_cancel_requested.load()) {
         if (!primed) {
             const size_t queued = RingCount(play_ring_);
             if (queued == 0 && play_drain_) break;
             if (!play_drain_ && queued < kPlaybackPrebufferFrames) {
-                vTaskDelay(pdMS_TO_TICKS(5));
+                if (work_signal_) xSemaphoreTake(work_signal_, pdMS_TO_TICKS(5));
+                else vTaskDelay(pdMS_TO_TICKS(5));
                 continue;
             }
             primed = queued > 0;
@@ -777,32 +803,38 @@ void AudioService::PlaySection() {
         if (got == 0) {
             // 收到软停且缓冲已排空 → 正常收尾（尾音已全部写进 codec）
             if (play_drain_ && !HasPendingPlayback()) break;
-            vTaskDelay(pdMS_TO_TICKS(5));
-            starve_ticks += 5;
-            // 仅当严重断流（超过 200ms 无任何数据）时才重新标记未预缓冲，
-            // 避免日常网络微抖动反复重置预缓冲，导致底层 DMA 播空而产生爆音。
-            if (starve_ticks >= 200) {
+            const TickType_t now_ticks = xTaskGetTickCount();
+            if (!starved_since) starved_since = now_ticks ? now_ticks : 1;
+            // 超过 500ms 无新帧才重进预缓冲，避免句间短停顿触发二次重攒延迟。
+            if (now_ticks - starved_since >= pdMS_TO_TICKS(500)) {
                 primed = false;
-                starve_ticks = 0;
+                starved_since = 0;
             }
+            if (work_signal_) xSemaphoreTake(work_signal_, pdMS_TO_TICKS(5));
+            else vTaskDelay(pdMS_TO_TICKS(5));
             continue;
         }
-        starve_ticks = 0;
+        starved_since = 0;
 
         const int frames = opus_decode(static_cast<OpusDecoder *>(opus_dec_handle_),
             opus_scratch_, static_cast<int32_t>(got), reinterpret_cast<int16_t *>(pcm_scratch_),
             kMaxPcmFrameBytes / sizeof(int16_t), 0);
         if (frames > 0 && !play_stop_) {
             const size_t bytes = static_cast<size_t>(frames) * sizeof(int16_t);
+            dsp.configure(static_cast<uint32_t>(playback_rate_), bsp_audio_get_master_volume());
+            dsp.process(reinterpret_cast<int16_t *>(pcm_scratch_), static_cast<size_t>(frames));
             if (!format_logged) {
                 ESP_LOGI(TAG, "Decoded PCM frame=%u bytes, I2S direct write", (unsigned)bytes);
                 format_logged = true;
             }
             if (bsp_audio_write(pcm_scratch_, bytes) != ESP_OK) {
+                s_visual_level.store(0, std::memory_order_relaxed);
                 ESP_LOGE(TAG, "I2S playback write failed (%u bytes)", (unsigned)bytes);
                 break;
             }
             playback_progress_.fetch_add(1);
+            if (!play_stop_ && !s_cancel_requested.load())
+                publish_level(pcm_scratch_, bytes, bsp_audio_get_master_volume());
         } else if (frames < 0) {
             ESP_LOGW(TAG, "Opus decode failed: %d (%u-byte frame)", frames, (unsigned)got);
         }
@@ -854,6 +886,7 @@ void AudioService::WorkerLoop() {
             PlaySection();
         }
         // 无论哪种模式结束，都回报"已停"，让控制任务安全地关闭句柄
+        s_visual_level.store(0, std::memory_order_relaxed);
         is_recording_ = false;
         is_playing_ = false;
         work_ = Work::Idle;

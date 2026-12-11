@@ -2,7 +2,7 @@
 
 [繁體中文](../README.md) · [Documentation index](index.md) · [Changelog](../CHANGELOG.md)
 
-Community firmware for the **FoloToy AI Passport, ESP32-C3, 8 MB Flash**, based on [manchunx7-bit/passport-os](https://github.com/manchunx7-bit/passport-os) `0.2.0-rc.56`. This fork's firmware version is **`0.2.0-rc.56-tw-best989`**.
+Community firmware for the **FoloToy AI Passport, ESP32-C3, 8 MB Flash**, based on [manchunx7-bit/passport-os](https://github.com/manchunx7-bit/passport-os) `0.2.0-rc.63`. This fork's firmware version is **`0.2.0-rc.63-tw`**.
 
 ## What this fork adds
 
@@ -10,8 +10,8 @@ Community firmware for the **FoloToy AI Passport, ESP32-C3, 8 MB Flash**, based 
 | --- | --- |
 | Traditional Chinese UI | Localized application and phone setup text, TC font subsets, and display-only conversion for dynamic CJK strings |
 | Home signature marquee | Long signatures scroll horizontally; text that fits remains stationary |
-| Color/monochrome home portraits | Switch a stored color photo between original color and theme monochrome without re-uploading; the original palette remains intact |
-| Fixed Taipei/Taiwan radio list | Ten built-in stations; automatic city discovery does not replace the list |
+| Color/monochrome home portraits | Switch a stored color photo between original color and theme monochrome without re-uploading. Color portraits saved by the rc.56 builds use a retired format and must be uploaded once more |
+| Fixed Taipei/Taiwan radio list | Ten built-in stations; automatic city discovery does not replace the list; a Xiaozhi voice request does, for that session |
 | Audio HLS compatibility | Audio-only variants up to 384 kbit/s, with unsupported video/encryption formats still rejected |
 | Reproducible resources | Pinned font converter, source-font checksum, third-party licenses, and targeted regression tests |
 
@@ -24,6 +24,7 @@ The upstream home screen, weather, business cards, games, stopwatch, pomodoro ti
 The detailed guides are currently in Traditional Chinese:
 
 - [Backup, build, installation, upgrade, and recovery](INSTALL.zh-TW.md)
+- [Upstream safe flashing guide (English)](safe-flashing.en.md)
 - [Buttons, Wi-Fi, portraits, cards, radio, and voice features](USAGE.zh-TW.md)
 - [Troubleshooting](TROUBLESHOOTING.zh-TW.md)
 - [Source layout, fonts, station changes, and testing](DEVELOPMENT.zh-TW.md)

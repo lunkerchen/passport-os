@@ -1,41 +1,38 @@
+// Switching a stored photo between color and monochrome must not need a new upload.
 const fs=require('node:fs'),vm=require('node:vm'),assert=require('node:assert/strict');
 const html=fs.readFileSync('main/apps/home/phone_setup.html','utf8');
 const algorithm=html.slice(html.indexOf('function portraitLocalContrast('),html.indexOf('async function imageFile('));
 const save=html.slice(html.indexOf('async function save(){'),html.indexOf("$('save').onclick="));
-assert.match(html,/<legend>頭像顯示方式<\/legend>/);
-assert.match(html,/id="portraitPresetFlat"[^>]*><span>單色/);
-assert.ok(html.indexOf('id="portraitPresetFlat"')<html.indexOf('id="photoTools"'),'modes must be available without uploading a new photo');
-const elements=new Map(),requests=[];
-const $=id=>{if(!elements.has(id))elements.set(id,{value:'',checked:false,disabled:false,getContext(){return {createImageData:()=>({data:new Uint8ClampedArray(96*138*4)}),putImageData(){}}}});return elements.get(id)};
-let stored=new Uint8Array(14280);stored.set([80,67,51,56,4,0,0,0]);
-for(let i=1;i<256;i++)stored[8+i*4+3]=255;
-stored.set([0,0,255,255],12);stored[1032]=1;
+assert.ok(html.indexOf('id="portraitModeMono"')<html.indexOf('id="photoTools"'),'mode must be available without choosing a photo');
+const elements=new Map(),posts=[];
+const $=id=>{if(!elements.has(id))elements.set(id,{value:'',getContext:()=>({createImageData:()=>({data:new Uint8ClampedArray(96*138*4)}),putImageData(){}})});return elements.get(id)};
+const PT37=8+96*138*17/8;
+let stored=new Uint8Array(PT37).fill(255);stored.set([80,84,51,55,0,100,0,0]);stored.set([0x00,0xf8],8);
 const original=new Uint8Array(stored);let readFailure=false,gate=null,failUpload=false;
-const context=vm.createContext({$,PORTRAIT:{w:96,h:138},portrait:null,storedPortrait:null,portraitLoaded:false,portraitDirty:false,portraitPreset:4,portraitPreparedCache:null,portraitPalette:[0,1,2,255],portraitSubjectPalette:[30,90,170,255],window:{__T:42},AbortController,setTimeout,clearTimeout,TextEncoder,
- say(id,text){$(id).textContent=text},imageLoading:0,cardBusy:false,verified:false,hasSaved:true,cards:[],step(){},renderCards(){},pendingMuseConfig:()=>false,saveCards:async()=>{},bytes:s=>Buffer.byteLength(s||''),selectedCityProfile:()=>({city:'',region:'',radio_city:'',lat:'',lon:''}),
- fetch:async url=>{requests.push({method:'GET',url});if(gate)await gate;if(readFailure)throw Error('offline');return {ok:true,arrayBuffer:async()=>stored.slice().buffer}},
- api:async(path,body)=>{requests.push({method:'POST',path,body});if(path==='/api/avatar'){if(failUpload)throw Error('upload failed');stored=new Uint8Array(body)}return {ok:true}}
+const context=vm.createContext({$,PORTRAIT:{w:96,h:138},portrait:null,storedPortrait:null,portraitMono:0,portraitModeDirty:false,portraitStyle:0,portraitStyles:[],portraitStyleInputs:[],portraitPreparedCache:null,portraitPalette:[0,1,2,255],portraitSubjectPalette:[30,90,170,255],window:{__T:42},AbortController,setTimeout,clearTimeout,
+ say(id,text){$(id).textContent=text},imageLoading:0,cardBusy:false,verified:false,hasSaved:true,cards:[],loadedProfile:{},step(){},renderCards(){},pendingMuseConfig:()=>false,saveCards:async()=>{},bytes:s=>Buffer.byteLength(s||''),selectedCityProfile:()=>({}),
+ fetch:async()=>{if(gate)await gate;if(readFailure)throw Error('offline');return {ok:true,arrayBuffer:async()=>stored.slice().buffer}},
+ api:async(path,body)=>{if(path==='/api/avatar'){posts.push(body);if(failUpload)throw Error('upload failed');stored=new Uint8Array(body)}return {ok:true}}
 });
 vm.runInContext(algorithm+'\n'+save,context);
+const choose=mono=>$(mono?'portraitModeMono':'portraitModeColor').onchange();
 (async()=>{
  await context.loadStoredPortrait(true);
- assert.equal(context.portraitPreset,4);assert.equal(context.portraitDirty,false);assert.equal($('portraitPresetColor').disabled,false);
- context.setPortraitPreset(2);assert.equal(requests.filter(r=>r.method==='POST').length,0,'switching only previews until save');
- await context.save();
- assert.equal(stored[5],1);assert.deepEqual(Array.from(stored.slice(8)),Array.from(original.slice(8)));
- assert.equal(context.portraitDirty,false);
- await context.loadStoredPortrait(true);assert.equal(context.portraitPreset,2);assert.equal($('portraitPresetFlat').checked,true);
- context.setPortraitPreset(4);await context.save();assert.deepEqual(Array.from(stored),Array.from(original));
- context.setPortraitPreset(2);failUpload=true;await context.save();assert.equal(context.portraitDirty,true,'failed save retains pending choice');assert.deepEqual(Array.from(stored),Array.from(original));
- failUpload=false;await context.save();assert.equal(stored[5],1);
- context.portraitDirty=false;readFailure=true;const writes=requests.filter(r=>r.path==='/api/avatar').length;
- await context.loadStoredPortrait(true);assert.equal($('portraitPresetColor').disabled,true);await context.save();
- assert.equal(requests.filter(r=>r.path==='/api/avatar').length,writes,'read failure must not replace an existing avatar');
- readFailure=false;stored=new Uint8Array(4976);stored.set([80,84,51,53,3,0,0,0]);await context.loadStoredPortrait(true);
- assert.equal(context.portraitPreset,2);assert.equal($('portraitPresetColor').disabled,true);
- context.setPortraitPreset(4);assert.equal(context.portraitPreset,2,'legacy monochrome cannot invent colors');
- context.portraitDirty=false;stored=original;let release;gate=new Promise(resolve=>{release=resolve});
- const pending=context.loadStoredPortrait(true);context.portrait={};context.portraitDirty=true;context.portraitPreset=2;release();await pending;gate=null;
- assert.equal(context.portraitPreset,2);assert.equal(context.storedPortrait,null,'late device response cannot replace a newly selected photo');
- console.log('Phone portrait modes: no-reupload save, persistent restore, original RGB preservation, upload/read failures and late-response protection PASS');
+ assert.equal($('portraitModeRow').hidden,false);assert.equal($('portraitModeColor').checked,true);
+ await context.save();assert.equal(posts.length,0,'an untouched portrait is not uploaded again');
+ assert.equal(context.portraitColor(context.portraitPacked(),0),0xff0000);
+ choose(1);assert.equal(posts.length,0,'switching only previews until save');
+ assert.equal(context.portraitColor(context.portraitPacked(),0),90,'red is level 1, as on the device');
+ await context.save();assert.equal(stored[4],1);assert.deepEqual(stored.slice(5),original.slice(5),'colors are kept');
+ await context.loadStoredPortrait(true);assert.equal($('portraitModeMono').checked,true);
+ choose(0);failUpload=true;await context.save();assert.equal(context.portraitModeDirty,true,'a failed save keeps the choice');
+ failUpload=false;await context.save();assert.deepEqual(stored,original);
+ const writes=posts.length;readFailure=true;await context.loadStoredPortrait(true);
+ assert.equal($('portraitModeRow').hidden,true);await context.save();assert.equal(posts.length,writes,'a read failure must not replace the portrait');
+ readFailure=false;stored=new Uint8Array(6664);stored.set([80,84,51,54,1]);await context.loadStoredPortrait(true);
+ assert.equal($('portraitModeRow').hidden,true,'theme styles have no original colors to switch back to');
+ stored=original;let release;gate=new Promise(resolve=>{release=resolve});
+ const pending=context.loadStoredPortrait(true);context.portrait={};release();await pending;
+ assert.equal(context.storedPortrait,null,'a late response cannot replace a newly selected photo');
+ console.log('Phone portrait modes: no-reupload save, restore, color preservation, failures and late response PASS');
 })().catch(error=>{console.error(error);process.exitCode=1});

@@ -1,6 +1,9 @@
 #pragma once
 #include "radio_player.h"
 
+// Referenced by name search and the HLS test catalog, so the spelling stays Simplified.
+inline constexpr RadioStation kChinaVoice{"中国之声", "央广 · 新闻综合", "http://satellitepull.cnr.cn/live/wxzgzs/playlist.m3u8", 0};
+
 // User-selected Taipei catalog stays fixed instead of being replaced by city search.
 inline constexpr bool kRadioFixedCatalog = true;
 
@@ -11,7 +14,7 @@ inline constexpr RadioStation kRadioPresets[] = {
     {"凤凰资讯", "HLS测试 · TS/AAC", "http://playtv-live.ifeng.com/live/06OLEEWQKN4_audio.m3u8", 0},
     {"SomaFM", "美国 · MP3测试", "https://ice6.somafm.com/groovesalad-128-mp3", 0},
     {"MANGORADIO", "德国 · MP3测试", "https://mangoradio.stream.laut.fm/mangoradio", 0},
-    {"中国之声", "MP3回归测试", "http://lhttp.qingting.fm/live/15318317/64k.mp3", 0},
+    kChinaVoice,
 #else
     {"ICRT", "臺北・英語與音樂", "https://stream.rcs.revma.com/x27mfpztxp3vv", 0},
     {"好事989 BEST RADIO", "臺北・流行音樂", "https://stream.rcs.revma.com/fkdywbc59duvv", 989},

@@ -51,7 +51,9 @@ constexpr int kCmdQueueDepth = 8;
 // 控制任务只做状态机 / UI / 小报文发送（ssl_write 约 2-3KB 栈）。
 // 真正吃栈的两件事已经拆走：OTA 的 mbedTLS 握手 → xzg_ota 临时任务；
 // Opus 编解码 → xzg_audio 常驻共用任务（24KB，见 xiaozhi_audio.cc 的说明）。
-constexpr size_t kControlTaskStack = 6144;
+// MCP tool calls run here (JSON, NVS, device control). 2026-11-07 device probe:
+// 1364 B left of 6144 after an in-session music search; heap-allocated per session.
+constexpr size_t kControlTaskStack = 7168;
 constexpr uint32_t kLoopTickMs = 20;
 
 // 定时器（毫秒）
@@ -92,6 +94,11 @@ std::atomic<bool> s_stop_requested{false};
 // 协议单例是否已经构造完成。构造它会写 NVS（含 SPI-Flash 擦写，调用链很深），
 // 只允许在栈足够大的控制任务里发生；按键任务（3072 字节栈）绝不能触发它。
 std::atomic<bool> s_protocol_ready{false};
+// Separate mailbox: a full volume/key queue cannot lose a double-click's
+// conversation request while OTA/TLS connection is still in progress.
+std::atomic<xiaozhi_listen_mode_t> s_conversation_requested{XZ_LISTEN_NONE};
+std::atomic<bool> s_conversation_end_requested{false};
+std::atomic<State> s_reported_state{State::Disconnected};
 
 // 控制任务私有状态
 State s_cur_state = State::Disconnected;
@@ -115,7 +122,7 @@ std::string s_retry_reason;
 bool s_conversation_active = false;
 // A user's OK while disconnected resumes listening only after the new hello
 // and audio reservation succeed. Background reconnects never open the mic.
-bool s_listen_after_connect = false;
+std::atomic<xiaozhi_listen_mode_t> s_listen_after_connect{XZ_LISTEN_NONE};
 
 // 连接参数缓存：OTA 请求要跑一次 HTTPS（几百毫秒 + 约 30KB 堆），
 // 不能每次断线重连都来一遍。首次 / 过期 / 连续失败时才重新拉。
@@ -124,7 +131,19 @@ std::string s_cfg_url;
 std::string s_cfg_token;
 int s_cfg_version = 3;
 int64_t s_cfg_fetched_ms = 0;
+// 跨 App 切换沿用上次 OTA 结果：OTA 成功时已把 url/token/version 写进 NVS，
+// 退出时只释放堆字符串、记下这个标志；再次进入且未过期就直接用 NVS 配置连 WS，
+// 省掉一次 HTTPS/TLS 握手。用它连失败一次就回到重新拉 OTA。
+bool s_cfg_carried = false;
 int s_connect_failures = 0;
+bool s_wifi_perf = false;
+
+void set_wifi_active_turn(bool active) {
+    if (active == s_wifi_perf) return;
+    s_wifi_perf = active;
+    WifiManager::GetInstance().SetPowerSaveLevel(
+        active ? WifiPowerSaveLevel::PERFORMANCE : WifiPowerSaveLevel::BALANCED);
+}
 
 int64_t now_ms() { return esp_timer_get_time() / 1000; }
 
@@ -172,6 +191,12 @@ void clear_timers() {
 void on_state_changed(State st) {
     State old = s_cur_state;
     s_cur_state = st;
+    set_wifi_active_turn(st == State::Listening || st == State::Thinking || st == State::Speaking);
+    // TTS stop can arrive with seconds of buffered speech still playing. Keep
+    // the speaking face/waveform until the existing bounded drain finishes.
+    if (old == State::Speaking && st != State::Speaking) {
+        xiaozhi::AudioService::GetInstance().StopPlayback();
+    }
     if (st == State::Listening && old != st) s_listening_since_ms = now_ms();
     if (st != State::Listening) s_listening_since_ms = 0;
     xiaozhi::ui_set_state(st);
@@ -180,12 +205,14 @@ void on_state_changed(State st) {
         xiaozhi::ui_set_status_text(s_retry_reason);
     }
 
+    // Listening can jump straight to Speaking if STT and TTS arrive between
+    // controller polls. Release recording before playback in either case.
+    if (st == State::Thinking || (old == State::Listening && st != State::Listening)) {
+        xiaozhi::AudioService::GetInstance().StopRecording();
+    }
     if (st == State::Thinking) {
         s_thinking_since_ms = now_ms();
         s_speaking_since_ms = 0;
-        // auto 模式的服务端 VAD 已完成断句。先等待录音 worker 完全退出，保证
-        // 后续 TTS 不会与麦克风并行，也不需要 C3 承担 AEC/全双工的内存开销。
-        xiaozhi::AudioService::GetInstance().StopRecording();
     } else if (st == State::Speaking) {
         s_thinking_since_ms = 0;
         s_speaking_since_ms = now_ms();
@@ -207,9 +234,9 @@ void on_state_changed(State st) {
         s_speaking_since_ms = 0;
     }
 
+    s_reported_state.store(st);
     // 离开"回复中"：把环形缓冲里剩余的音频播完再收尾（尾音不被切掉）
     if (old == State::Speaking && st != State::Speaking) {
-        xiaozhi::AudioService::GetInstance().StopPlayback();
         // 对话模式：上一句回复已彻底播完、扬声器已静音后，再开启下一轮录音。
         // 通过命令队列执行，避免在协议事件处理栈里递归切换音频生命周期。
         if (st == State::Idle && s_conversation_active && s_session_ready &&
@@ -331,7 +358,8 @@ void do_connect() {
     s_retry_reason.clear();
 
     const int64_t t = now_ms();
-    const bool cfg_stale = !s_cfg_valid || (t - s_cfg_fetched_ms > kOtaRefreshMs) ||
+    const bool carried = s_cfg_carried && s_connect_failures == 0;
+    const bool cfg_stale = (!s_cfg_valid && !carried) || (t - s_cfg_fetched_ms > kOtaRefreshMs) ||
                            (s_connect_failures >= kOtaRetryAfterFailures);
 
     // 1. 需要时先向后台换 websocket 配置。官方后台必须走这一步：
@@ -339,6 +367,7 @@ void do_connect() {
     //    activation{code,message} 要求用户先绑定。
     if (cfg_stale) {
         xiaozhi::ui_set_status_text("正在準備連線");
+        s_cfg_carried = false;
         xiaozhi::OtaOutcome ota;
         if (!fetch_ota_config(&ota)) {
             s_retry_reason = "無法連線伺服器";
@@ -435,7 +464,8 @@ void do_connect() {
     s_connect_started_ms = now_ms();
 }
 
-void do_start_listen() {
+void do_start_listen(xiaozhi_listen_mode_t mode = XZ_LISTEN_CONTINUOUS) {
+    if (s_stop_requested || !s_app_active) return;
     if (proto().NeedsRestart() || !proto().IsConnected()) {
         post_cmd(Cmd::Connect);
         return;
@@ -454,7 +484,7 @@ void do_start_listen() {
         xiaozhi::ui_set_status_text("傳送失敗，請重試");
         return;
     }
-    s_conversation_active = true;
+    s_conversation_active = mode == XZ_LISTEN_CONTINUOUS;
     s_listening_since_ms = now_ms();
 
     // 录音任务只负责采集+编码，帧由本任务（drain_audio_tx）负责发送
@@ -496,13 +526,22 @@ int drain_audio_tx() {
     return sent;
 }
 
+void abort_protocol_or_reconnect() {
+    if (proto().TriggerAbort()) return;
+    // A failed abort leaves the protocol in its old state. Reconnect with audio off.
+    proto().Stop();
+    s_session_ready = false;
+    if (!xiaozhi::AudioService::GetInstance().ReleaseSessionResources()) s_audio_recovery_required = true;
+    schedule_reconnect(kReconnectDelayMs);
+}
+
 void do_stop_listen() {
-    if (s_cur_state != State::Listening) return;
+    if (proto().GetState() != State::Listening) return;
     // auto 对话模式下，OK 表示结束整段对话，而不是提交当前一句（断句由服务端
     // VAD 完成）。先彻底停录音，再 abort，避免退出后仍继续上传声音。
     s_conversation_active = false;
     xiaozhi::AudioService::GetInstance().StopRecording();
-    proto().TriggerAbort();
+    abort_protocol_or_reconnect();
 }
 
 void do_abort() {
@@ -521,8 +560,10 @@ void do_stop_app() {
              (unsigned)esp_get_free_heap_size(),
              (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
 
+    set_wifi_active_turn(false);
     s_conversation_active = false;
-    s_listen_after_connect = false;
+    s_listen_after_connect = XZ_LISTEN_NONE;
+    s_conversation_requested = XZ_LISTEN_NONE;
     s_session_ready = false;
     // The worker owns a second reference and completes without this task. Keep
     // a global running flag so the next app cannot reuse OTA's response buffer.
@@ -538,6 +579,7 @@ void do_stop_app() {
     s_protocol_ready = false;
     // Reconnects within this app retain the cache; leaving returns all strings
     // allocated during OTA/TLS so they cannot split the next app's codec heap.
+    if (s_cfg_valid) s_cfg_carried = true;
     s_cfg_valid = false;
     std::string{}.swap(s_cfg_url);
     std::string{}.swap(s_cfg_token);
@@ -579,7 +621,7 @@ void handle_proto_event(const Event &ev) {
         xiaozhi::ui_set_status_text("正在建立連線");
         break;
 
-    case EvType::HelloOk:
+    case EvType::HelloOk: {
         if (!proto().HandshakeDone() || !proto().IsConnected()) break;
         s_connect_pending = false;
         s_reconnect_at_ms = 0;
@@ -603,11 +645,11 @@ void handle_proto_event(const Event &ev) {
         s_reconnect_delay_ms = kReconnectDelayMs;
         s_retry_reason.clear();
         xiaozhi::ui_set_status_text("準備就緒");
-        if (s_listen_after_connect) {
-            s_listen_after_connect = false;
-            do_start_listen();
-        }
+        const auto mode = s_listen_after_connect.exchange(XZ_LISTEN_NONE);
+        if (mode != XZ_LISTEN_NONE && !s_conversation_end_requested) do_start_listen(mode);
         break;
+
+    }
 
     case EvType::StateChanged:
         on_state_changed(ev.state);
@@ -657,6 +699,7 @@ void handle_proto_event(const Event &ev) {
         break;
 
     case EvType::LlmEmotion:
+        xiaozhi::ui_set_emotion(ev.text);
         break;
 
     case EvType::Alert:
@@ -676,7 +719,9 @@ void handle_cmd(Cmd c) {
         s_reconnect_at_ms = 0;
         do_connect();
         break;
-    case Cmd::StartListen: do_start_listen(); break;
+    case Cmd::StartListen:
+        if (s_conversation_active && !s_conversation_end_requested) do_start_listen();
+        break;
     case Cmd::StopListen:  do_stop_listen();  break;
     case Cmd::Abort:       do_abort();        break;
     case Cmd::VolUp:       set_volume(+10);   break;
@@ -686,7 +731,7 @@ void handle_cmd(Cmd c) {
         // concurrently stop/destroy. Resolve the button against live state here.
         if (proto().NeedsRestart() || !proto().IsConnected() ||
             !proto().HandshakeDone() || !s_session_ready) {
-            s_listen_after_connect = true;
+            s_listen_after_connect = XZ_LISTEN_CONTINUOUS;
             do_connect();
         }
         else if (proto().GetState() == State::Speaking) do_abort();
@@ -695,6 +740,34 @@ void handle_cmd(Cmd c) {
         break;
     case Cmd::Stop:        do_stop_app();     break;
     }
+}
+
+void process_conversation_request() {
+    if (s_conversation_end_requested.exchange(false)) {
+        s_conversation_requested = XZ_LISTEN_NONE;
+        s_listen_after_connect = XZ_LISTEN_NONE;
+        s_conversation_active = false;
+        if (s_stop_requested || !s_app_active) return;
+        const State state = proto().GetState();
+        if (state == State::Listening || state == State::Thinking || state == State::Speaking) {
+            auto &audio = xiaozhi::AudioService::GetInstance();
+            audio.StopRecording();
+            audio.AbortPlayback();
+            abort_protocol_or_reconnect();
+        }
+        if (s_cur_state != proto().GetState()) on_state_changed(proto().GetState());
+        return;
+    }
+    const auto mode = s_conversation_requested.exchange(XZ_LISTEN_NONE);
+    if (mode == XZ_LISTEN_NONE || s_stop_requested || !s_app_active) return;
+    if (proto().NeedsRestart() || !proto().IsConnected() ||
+        !proto().HandshakeDone() || !s_session_ready) {
+        s_listen_after_connect = mode;
+        do_connect();
+        return;
+    }
+    // A repeated start request cannot stop recording or interrupt a reply.
+    if (proto().GetState() == State::Idle) do_start_listen(mode);
 }
 
 void tick() {
@@ -723,11 +796,10 @@ void tick() {
 
     if (proto().GetState() == State::Listening && s_listening_since_ms != 0 &&
         t - s_listening_since_ms >= kListeningTimeoutMs) {
+        ESP_LOGI(TAG, "Listening timed out; stopping microphone");
         s_listening_since_ms = 0;
-        s_conversation_active = false;
-        xiaozhi::AudioService::GetInstance().StopRecording();
-        proto().TriggerAbort();
-        xiaozhi::ui_set_ai_text("錄音已停止，請按確定再說一次。");
+        do_stop_listen();
+        xiaozhi::ui_set_ai_text("聆聽超時，已停止錄音。");
     }
 
     // 3. 思考态无响应 → 主动 abort，避免 UI 永久卡在"思考中"按 OK 没反应
@@ -816,7 +888,10 @@ void control_task(void *arg) {
             break;
         }
 
+        process_conversation_request();
+
         // 录音帧的发送在这里完成（不是录音任务），见 drain_audio_tx 的说明
+        if (proto().ProcessMcp()) did_work = true;
         if (drain_audio_tx() > 0) did_work = true;
 
         tick();
@@ -889,10 +964,13 @@ void xiaozhi_app_start(void) {
     xQueueReset(s_cmd_q);
     while (xSemaphoreTake(s_stopped_sem, 0) == pdTRUE) { }
 
+    s_reported_state.store(State::Connecting);
+    s_conversation_end_requested = false;
     s_app_active = true;
     s_stop_requested = false;
+    s_conversation_requested = XZ_LISTEN_NONE;
     s_cur_state = State::Disconnected;
-    s_listen_after_connect = false;
+    s_listen_after_connect = XZ_LISTEN_NONE;
     clear_timers();
     s_reconnect_at_ms = 0;
     s_next_connect_attempt_ms = 0;
@@ -902,6 +980,7 @@ void xiaozhi_app_start(void) {
     s_audio_recovery_required = false;
     s_retry_reason.clear();
     s_connect_failures = 0;
+    s_wifi_perf = false;
 
     ESP_LOGI(TAG, "Starting Xiaozhi app...");
     s_control_running.store(true);
@@ -921,7 +1000,38 @@ void xiaozhi_app_start(void) {
     }
 }
 
+void xiaozhi_app_request_conversation(xiaozhi_listen_mode_t mode) {
+    if (s_app_active && !s_stop_requested) s_conversation_requested = mode;
+}
+
+void xiaozhi_app_request_end_conversation(void) {
+    if (s_app_active && !s_stop_requested) s_conversation_end_requested = true;
+}
+
+const char *xiaozhi_app_conversation_status(bool *can_end) {
+    const auto state = s_reported_state.load();
+    const bool pending = s_listen_after_connect != XZ_LISTEN_NONE ||
+                         s_conversation_requested != XZ_LISTEN_NONE;
+    *can_end = pending || state == State::Listening || state == State::Thinking || state == State::Speaking;
+    if (s_conversation_end_requested) {
+        *can_end = false;
+        return "ending";
+    }
+    if (pending) return "connecting";
+    switch (state) {
+        case State::Connecting: return "connecting";
+        case State::Idle: return "idle";
+        case State::Listening: return "listening";
+        case State::Thinking: return "thinking";
+        case State::Speaking: return "speaking";
+        case State::Error: return "error";
+        default: return "disconnected";
+    }
+}
+
 bool xiaozhi_app_prepare_stop(void) {
+    s_conversation_end_requested = false;
+    s_conversation_requested = XZ_LISTEN_NONE;
     if (s_app_active.exchange(false)) post_cmd(Cmd::Stop);
     if (!s_control_running.load() && s_audio_ready) {
         if (xiaozhi::AudioService::GetInstance().Deinit()) s_audio_ready = false;

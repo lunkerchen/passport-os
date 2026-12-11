@@ -54,7 +54,8 @@ static bool token_ok(httpd_req_t *req) {
 // ---------------------------------------------------------------------------
 // Phone-side crop, pixel grid and four-tone quantization; upload packed 2bpp indices.
 // ---------------------------------------------------------------------------
-extern const char phone_page_start[] asm("_binary_phone_setup_html_start");
+extern const char phone_page_start[] asm("_binary_phone_setup_html_gz_start");
+extern const char phone_page_end[] asm("_binary_phone_setup_html_gz_end");
 extern const char cities_start[] asm("_binary_cities_json_gz_start");
 extern const char cities_end[] asm("_binary_cities_json_gz_end");
 static std::atomic<int> s_network_state{0}; // 0 idle, 1 connecting, 2 verified, 3 failed
@@ -91,19 +92,14 @@ static esp_err_t handler_index(httpd_req_t *req) {
         return handler_captive(req);
     httpd_resp_set_type(req, "text/html; charset=utf-8");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store, max-age=0");
-    // 先把一次性 token 注入成 window.__T,再原样输出页面 —— 用分块发送避免
-    // 为了替换占位符而整页复制一遍(页面约 5KB,httpd 任务栈不宽裕)。
-    char head[48];
-    int n = std::snprintf(head, sizeof(head), "<script>window.__T='%lu'</script>",
-                          (unsigned long)s_token);
-    // Keep the doctype first so phone browsers use standards mode.
-    const char *insert = strstr(phone_page_start, "<head>") + 6;
-    httpd_resp_send_chunk(req, phone_page_start, insert - phone_page_start);
-    httpd_resp_sendstr_chunk(req, head);
-    httpd_resp_sendstr_chunk(req, insert);
-    httpd_resp_send_chunk(req, nullptr, 0);
-    (void)n;
-    return ESP_OK;
+    httpd_resp_set_hdr(req, "Content-Encoding", "gzip");
+    // 页面在 flash 中已 gzip,无法再原样注入;一次性 token 改由 cookie 交给页面脚本
+    // (页面读出后仍走 t= 参数鉴权,cookie 本身不参与鉴权,不引入 CSRF)。
+    char cookie[48];
+    std::snprintf(cookie, sizeof(cookie), "pt=%lu; Path=/; SameSite=Strict",
+                  (unsigned long)s_token);
+    httpd_resp_set_hdr(req, "Set-Cookie", cookie);
+    return httpd_resp_send(req, phone_page_start, phone_page_end - phone_page_start);
 }
 
 static esp_err_t handler_cities(httpd_req_t *req) {
@@ -135,6 +131,17 @@ static esp_err_t handler_profile_get(httpd_req_t *req) {
     cJSON *subject = cJSON_AddArrayToObject(root, "portrait_subject_palette");
     for (uint8_t level = 0; level < 4; ++level)
         cJSON_AddItemToArray(subject, cJSON_CreateNumber(ui_theme_portrait_subject_color(level)));
+    cJSON *styles = cJSON_AddArrayToObject(root, "portrait_styles");
+    for (size_t index = 0; index < ui_portrait_style_count(); ++index) {
+        const ui_portrait_style_t style = ui_portrait_style_get(index);
+        cJSON *entry = cJSON_CreateObject();
+        cJSON_AddNumberToObject(entry, "id", style.id);
+        cJSON_AddStringToObject(entry, "label", style.label);
+        cJSON *colors = cJSON_AddArrayToObject(entry, "palette");
+        for (uint8_t level = 0; level < 4; ++level)
+            cJSON_AddItemToArray(colors, cJSON_CreateNumber(style.palette[level]));
+        cJSON_AddItemToArray(styles, entry);
+    }
     cJSON_AddBoolToObject(root, "share_image", home_profile_has_share_image());
     char *json = cJSON_PrintUnformatted(root);
     cJSON_Delete(root);
@@ -241,16 +248,19 @@ static esp_err_t handler_muse_post(httpd_req_t *req) {
 
 static esp_err_t handler_avatar_get(httpd_req_t *req) {
     if (!token_ok(req)) return send_json(req, 401, "{\"error\":\"unauthorized\"}");
-    auto *data = static_cast<uint8_t *>(std::malloc(HOME_AVATAR_MAX_BYTES));
+    const size_t cap = home_profile_avatar_is_rgb565() ? HOME_AVATAR_RGB565_BYTES : HOME_AVATAR_MAX_BYTES;
+    auto *data = static_cast<uint8_t *>(std::calloc(1, cap));
     if (!data) return send_json(req, 400, "{\"error\":\"oom\"}");
-    const esp_err_t loaded = home_profile_read_avatar(data, HOME_AVATAR_MAX_BYTES);
+    const esp_err_t loaded = home_profile_read_avatar(data, cap);
     if (loaded != ESP_OK) {
         std::free(data);
         return send_json(req, 400, "{\"error\":\"avatar\"}");
     }
+    const size_t payload_bytes = home_portrait_is_rgb565(data) ? HOME_AVATAR_RGB565_BYTES :
+        home_portrait_is_color(data) ? HOME_AVATAR_COLOR_BYTES : HOME_AVATAR_BYTES;
     httpd_resp_set_type(req, "application/octet-stream");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store, max-age=0");
-    const esp_err_t sent = httpd_resp_send(req, reinterpret_cast<const char *>(data), home_portrait_stored_size(data));
+    const esp_err_t sent = httpd_resp_send(req, reinterpret_cast<const char *>(data), payload_bytes);
     std::free(data);
     return sent;
 }

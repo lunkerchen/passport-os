@@ -7,6 +7,7 @@
 #include "bsp_battery.h"
 #include "app_fonts.h"
 #include "ui_pixel.h"
+#include "ui/status_wifi.h"
 #include "esp_timer.h"
 #include "esp_heap_caps.h"
 #include "esp_system.h"
@@ -25,6 +26,7 @@ lv_obj_t *s_screen, *s_phase, *s_time, *s_status, *s_count, *s_primary;
 lv_obj_t *s_progress, *s_dots[4], *s_notice;
 lv_timer_t *s_timer;
 ui_pixel_battery_t s_battery{};
+lv_obj_t *s_wifi_bars[3] = {nullptr, nullptr, nullptr};
 uint64_t s_battery_updated_us, s_notice_until_us;
 bool s_reset_confirm;
 
@@ -111,6 +113,7 @@ void refresh() {
     ui_pixel_bg_color(s_progress, accent);
     if (!s_battery_updated_us || now - s_battery_updated_us >= 5000000ULL) {
         ui_pixel_battery_set(&s_battery, bsp_battery_soc());
+        ui_status_wifi_refresh(s_wifi_bars);
         s_battery_updated_us = now;
     }
 }
@@ -128,9 +131,10 @@ void start() {
     s_screen = lv_obj_create(nullptr);
     ui_pixel_background(s_screen);
     lv_obj_t *top = ui_pixel_top_bar(s_screen);
+    ui_pixel_wifi_bars_create(top, UI_STATUS_WIFI_X, 18, s_wifi_bars);
     lv_obj_t *title = ui_pixel_label(top, "番茄鐘", &buddy_font_16, UI_TEXT);
-    lv_obj_align(title, LV_ALIGN_LEFT_MID, 12, 0);
-    s_battery = ui_pixel_battery_create(top, 206, 6, UI_TEXT, &lv_font_montserrat_14);
+    lv_obj_align(title, LV_ALIGN_LEFT_MID, 42, 0);
+    s_battery = ui_pixel_battery_create(top, UI_STATUS_BATTERY_X, 6, UI_TEXT, &lv_font_montserrat_14);
     s_phase = label("", &pomodoro_font_20, UI_ACCENT, 12, 49, 216, 28);
     s_time = label("", &pomodoro_digits_48, UI_TEXT, 12, 90, 216, 62);
     s_status = label("", &buddy_font_16, UI_TEXT_DIM, 12, 154, 216, 24);
@@ -159,6 +163,7 @@ void stop() {
     if (s_screen) { lv_obj_delete(s_screen); s_screen = nullptr; }
     s_phase = s_time = s_status = s_count = s_primary = s_progress = nullptr;
     for (auto &dot : s_dots) dot = nullptr;
+    for (auto &bar : s_wifi_bars) bar = nullptr;
     s_battery = {};
     s_reset_confirm = false;
     ESP_LOGI(kTag, "UI released; status=%u remaining=%u completed=%u", s_clock.status,
@@ -198,6 +203,26 @@ void on_key(uint8_t button, app_btn_event_t event, uint16_t) {
 void pomodoro_export_state(pomodoro_t *out) { *out = s_clock; }
 void pomodoro_import_state(const pomodoro_t &state) { s_clock = state; }
 
+bool pomodoro_control(pomodoro_action_t action, uint8_t phase,
+                      PomodoroSnapshot *out, pomodoro_command_result_t *result) {
+    if (!bsp_lvgl_lock(50)) return false;
+    const uint64_t now = esp_timer_get_time();
+    *result = pomodoro_command(&s_clock, action, phase, now);
+    if (*result == POMODORO_COMMAND_OK && action != POMODORO_QUERY) {
+        s_reset_confirm = false;
+        remove_notice();
+        if (!s_clock.sound_pending) ui_sfx_cancel_alarm();
+        refresh();
+    }
+    *out = {pomodoro_remaining_seconds(&s_clock, now), s_clock.completed,
+            s_clock.phase, s_clock.status};
+    ESP_LOGI(kTag, "voice action=%u result=%u status=%u phase=%u remaining=%u completed=%u",
+        unsigned(action), unsigned(*result), unsigned(out->status), unsigned(out->phase),
+        unsigned(out->remaining_seconds), unsigned(out->completed));
+    bsp_lvgl_unlock();
+    return true;
+}
+
 void pomodoro_service_tick() {
     if (!bsp_lvgl_lock(30)) return;
     const uint64_t now = esp_timer_get_time();
@@ -223,7 +248,7 @@ void pomodoro_service_tick() {
                 const uint32_t before = esp_get_free_heap_size();
                 s_notice = lv_label_create(lv_layer_top());
                 lv_label_set_text_static(s_notice, s_clock.phase == POMODORO_FOCUS ?
-                    "番茄鍾 · 專注完成" : "番茄鍾 · 休息結束");
+                    "番茄鐘 · 專注完成" : "番茄鐘 · 休息結束");
                 lv_obj_set_style_text_font(s_notice, &buddy_font_16, 0);
                 lv_obj_set_style_text_color(s_notice, lv_color_hex(UI_ON_ACCENT), 0);
                 lv_obj_set_style_text_align(s_notice, LV_TEXT_ALIGN_CENTER, 0);

@@ -1,8 +1,11 @@
 #include "launcher/power.h"
 
+#include "companion_bg_mic.h"
 #include "launcher/app_registry.h"
 #include "launcher/battery_guard.h"
 #include "launcher/system_overlay.h"
+#include "apps/reminders/reminder_service.h"
+#include "ui_sfx.h"
 #include "bsp_audio.h"
 #include "bsp_battery.h"
 #include "bsp_button.h"
@@ -21,7 +24,6 @@ namespace {
 
 constexpr char kTag[] = "power";
 constexpr gpio_num_t kWakePin = GPIO_NUM_0;  // shared button ADC node
-constexpr uint8_t kLowBatteryBrightness = 60;
 constexpr uint16_t kButtonRanges[BSP_BTN_COUNT][2] = BSP_BTN_MV_TABLE;
 bool s_hold_hint;
 
@@ -82,6 +84,10 @@ void power_boot_check(void) {
 void power_off(const char *message) {
     ESP_LOGW(kTag, "Power off: %s", message ? message : "(silent)");
     bsp_audio_set_master_volume(0);
+    // Alarms ignore master volume; stop any ringing before shutting down.
+    bg_mic_stop(false);
+    reminders::dismiss_for_navigation();
+    ui_sfx_cancel_alarm();
     if (message) {
         show_notice(message, 0);
         vTaskDelay(pdMS_TO_TICKS(1800));
@@ -104,12 +110,15 @@ bool power_battery_tick(void) {
     static battery_guard_t guard;
     const int soc = bsp_battery_soc();
     switch (battery_guard_step(&guard, soc, bsp_battery_mv())) {
-        case BATTERY_WARN: {
+        case BATTERY_WARN:
+        case BATTERY_CRITICAL: {
+            const bool critical = soc <= BATTERY_CRITICAL_SOC;
             ESP_LOGW(kTag, "Low battery: %d%%", soc);
             // Session-only dimming; the saved brightness returns after a charge and reboot.
-            bsp_display_set_master_brightness(
-                std::min(bsp_display_get_master_brightness(), kLowBatteryBrightness));
-            show_notice("電量低於 10%\n已調暗螢幕，請儘快充電", 4000);
+            bsp_display_set_master_brightness(battery_brightness(soc, bsp_display_get_master_brightness()));
+            // Silent by user request (2026-11-21): on-screen notice and dimming only, no beep.
+            show_notice(critical ? "電量低於 5%\n即將自動關機，請立即充電"
+                                 : "電量低於 10%\n已調暗螢幕，請儘快充電", 4000);
             return false;
         }
         case BATTERY_SHUTDOWN:

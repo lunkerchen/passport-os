@@ -308,27 +308,89 @@ bool home_profile_has_avatar(void) {
         home_portrait_upload_size(st.st_size);
 }
 
+bool home_profile_avatar_is_rgb565(void) {
+    if (storage_busy() || avatar_load() != ESP_OK) return false;
+    struct stat st;
+    return stat(avatar_path(), &st) == 0 && (size_t)st.st_size == HOME_AVATAR_RGB565_BYTES;
+}
+
+esp_err_t home_profile_read_avatar_rgb565(uint8_t *dst, size_t cap, uint32_t bg_rgb888,
+                                          const uint32_t mono_rgb888[4]) {
+    if (!dst || !mono_rgb888 || cap < HOME_PORTRAIT_RGB565_BYTES) return ESP_ERR_INVALID_ARG;
+    esp_err_t err = avatar_load();
+    if (err != ESP_OK) return err;
+    struct stat st;
+    if (stat(avatar_path(), &st) != 0) return ESP_ERR_NOT_FOUND;
+    if ((size_t)st.st_size != HOME_AVATAR_RGB565_BYTES) return ESP_ERR_INVALID_SIZE;
+    FILE *fp = fopen(avatar_path(), "rb");
+    if (!fp) return ESP_ERR_NOT_FOUND;
+    uint8_t header[HOME_PORTRAIT_HEADER_BYTES];
+    if (fread(header, 1, sizeof(header), fp) != sizeof(header) ||
+        !home_portrait_valid_for_size(header, HOME_AVATAR_RGB565_BYTES) ||
+        fread(dst, 1, HOME_PORTRAIT_RGB565_BYTES, fp) != HOME_PORTRAIT_RGB565_BYTES) {
+        fclose(fp);
+        return ESP_FAIL;
+    }
+    if (header[4] == 1) {
+        for (size_t i = 0; i < HOME_PORTRAIT_RGB565_BYTES; i += 2) {
+            const uint8_t level = home_portrait_rgb565_level((uint16_t)(dst[i] | (dst[i + 1] << 8)));
+            const uint16_t mono = home_portrait_rgb565(mono_rgb888[level]);
+            dst[i] = (uint8_t)(mono & 0xffu);
+            dst[i + 1] = (uint8_t)(mono >> 8);
+        }
+    }
+    const uint16_t bg565 = home_portrait_rgb565(bg_rgb888);
+    const uint8_t bg_lo = (uint8_t)(bg565 & 0xffu), bg_hi = (uint8_t)(bg565 >> 8);
+    uint8_t mask_buf[128];
+    size_t remaining = HOME_PORTRAIT_MASK_BYTES;
+    size_t pixel = 0;
+    while (remaining > 0) {
+        const size_t want = remaining < sizeof(mask_buf) ? remaining : sizeof(mask_buf);
+        if (fread(mask_buf, 1, want, fp) != want) {
+            fclose(fp);
+            return ESP_FAIL;
+        }
+        for (size_t i = 0; i < want; ++i) {
+            const uint8_t b = mask_buf[i];
+            if (b == 0xff) {
+                pixel += 8;
+                continue;
+            }
+            for (int k = 0; k < 8; ++k, ++pixel) {
+                if (!(b & (128u >> k))) {
+                    dst[pixel * 2] = bg_lo;
+                    dst[pixel * 2 + 1] = bg_hi;
+                }
+            }
+        }
+        remaining -= want;
+    }
+    fclose(fp);
+    return ESP_OK;
+}
+
 esp_err_t home_profile_read_avatar(uint8_t *dst, size_t cap) {
-    if (!dst || cap < HOME_AVATAR_BYTES) return ESP_ERR_INVALID_ARG;
+    if (!dst || cap < HOME_AVATAR_MAX_BYTES) return ESP_ERR_INVALID_ARG;
     esp_err_t err = avatar_load();
     if (err != ESP_OK) return err;
     struct stat st;
     if (stat(avatar_path(), &st) != 0) return ESP_ERR_NOT_FOUND;
     if (!home_portrait_upload_size(st.st_size))
         return ESP_ERR_INVALID_SIZE;
-    if (st.st_size == HOME_AVATAR_COLOR_BYTES && cap < HOME_AVATAR_COLOR_BYTES) return ESP_ERR_INVALID_SIZE;
     FILE *fp = fopen(avatar_path(), "rb");
     if (!fp) return ESP_ERR_NOT_FOUND;
     size_t got = 0;
-    if (st.st_size == HOME_AVATAR_COLOR_BYTES) {
-        got = fread(dst, 1, HOME_AVATAR_COLOR_BYTES, fp);
+    if ((size_t)st.st_size == HOME_AVATAR_RGB565_BYTES) {
+        if (cap < HOME_AVATAR_RGB565_BYTES) { fclose(fp); return ESP_ERR_INVALID_SIZE; }
+        got = fread(dst, 1, HOME_AVATAR_RGB565_BYTES, fp);
         fclose(fp);
-        return got == HOME_AVATAR_COLOR_BYTES && home_portrait_valid_color(dst) ? ESP_OK : ESP_FAIL;
+        return got == HOME_AVATAR_RGB565_BYTES &&
+            home_portrait_valid_for_size(dst, HOME_AVATAR_RGB565_BYTES) ? ESP_OK : ESP_FAIL;
     }
-    if (st.st_size == HOME_AVATAR_BYTES) {
-        got = fread(dst, 1, HOME_AVATAR_BYTES, fp);
+    if (st.st_size == HOME_AVATAR_COLOR_BYTES || st.st_size == HOME_AVATAR_BYTES) {
+        got = fread(dst, 1, st.st_size, fp);
         fclose(fp);
-        return got == HOME_AVATAR_BYTES && home_portrait_valid_header(dst) ? ESP_OK : ESP_FAIL;
+        return got == (size_t)st.st_size && home_portrait_valid_for_size(dst, (size_t)st.st_size) ? ESP_OK : ESP_FAIL;
     }
     memset(dst, 0xff, HOME_AVATAR_BYTES);
     home_portrait_init_header(dst, 0);
@@ -413,15 +475,12 @@ esp_err_t home_profile_write_avatar_chunk(const uint8_t *data, size_t len,
         return avatar_save_failure(flushed ? "flush" : "close", ESP_FAIL,
                                    flushed ? flush_errno : close_errno);
     }
-    if (total_bytes == HOME_AVATAR_BYTES || total_bytes == HOME_AVATAR_COLOR_BYTES) {
+    if (total_bytes == HOME_AVATAR_RGB565_BYTES || total_bytes == HOME_AVATAR_COLOR_BYTES ||
+        total_bytes == HOME_AVATAR_BYTES) {
         uint8_t header[HOME_PORTRAIT_HEADER_BYTES];
         FILE *check = fopen(s_avatar_paths[s_avatar_upload_bank], "rb");
-        bool valid = check && fread(header, 1, sizeof(header), check) == sizeof(header);
-        if (valid && total_bytes == HOME_AVATAR_COLOR_BYTES) {
-            uint8_t prefix[HOME_PORTRAIT_HEADER_BYTES + 1024];
-            memcpy(prefix, header, sizeof(header));
-            valid = fread(prefix + sizeof(header), 1, 1024, check) == 1024 && home_portrait_valid_color(prefix);
-        } else if (valid) valid = home_portrait_valid_header(header);
+        const bool valid = check && fread(header, 1, sizeof(header), check) == sizeof(header) &&
+            home_portrait_valid_for_size(header, total_bytes);
         if (check) fclose(check);
         if (!valid) {
             remove(s_avatar_paths[s_avatar_upload_bank]);

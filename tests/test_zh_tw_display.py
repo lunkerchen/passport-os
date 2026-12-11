@@ -8,6 +8,7 @@ typedef struct { int unused; } lv_obj_t;
 extern int fail_alloc;
 static inline void *lv_malloc(size_t n) { return fail_alloc ? NULL : malloc(n); }
 static inline void lv_free(void *p) { free(p); }
+const char *lv_label_get_text(const lv_obj_t *o);
 ''')
     (work/'test.c').write_text('''#include <assert.h>
 #include <stdio.h>
@@ -17,7 +18,9 @@ static inline void lv_free(void *p) { free(p); }
 int fail_alloc;
 static char rendered[1024];
 static const char *static_pointer;
-void __real_lv_label_set_text(lv_obj_t *o, const char *s) { (void)o; if (s) strcpy(rendered,s); else strcpy(rendered,"<refresh>"); }
+static int updates;
+const char *lv_label_get_text(const lv_obj_t *o) { (void)o; return rendered; }
+void __real_lv_label_set_text(lv_obj_t *o, const char *s) { (void)o; ++updates; if (s) strcpy(rendered,s); else strcpy(rendered,"<refresh>"); }
 void __real_lv_label_set_text_static(lv_obj_t *o, const char *s) { (void)o; static_pointer=s; }
 void __wrap_lv_label_set_text(lv_obj_t *,const char *);
 void __wrap_lv_label_set_text_static(lv_obj_t *,const char *);
@@ -40,7 +43,10 @@ int main(void) {
     fail_alloc=1;
     __wrap_lv_label_set_text(&label,"连接"); assert(!strcmp(rendered,"连接"));
     fail_alloc=0;
+    __wrap_lv_label_set_text(&label,"10分钟前"); assert(!strcmp(rendered,"10分鐘前"));
+    updates=0;
     for(int i=0;i<1000;i++) __wrap_lv_label_set_text(&label,source);
+    assert(updates==1);
     puts("Traditional Chinese rendering: UTF-8, source preservation, static lifetime, NULL, allocation failure and 1000 updates PASS");
 }
 ''')

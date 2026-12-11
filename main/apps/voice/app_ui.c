@@ -24,9 +24,9 @@ esp_err_t app_ui_init(void) {
     if(s_screen)return ESP_OK;
     s_screen=lv_obj_create(NULL);ui_pixel_background(s_screen);
     lv_obj_t *top=ui_pixel_top_bar(s_screen);
-    ui_pixel_wifi_bars_create(top, 12, 18, s_wifi_bars);
+    ui_pixel_wifi_bars_create(top, UI_STATUS_WIFI_X, 18, s_wifi_bars);
     lv_obj_t *name=ui_pixel_label(top,"隨身語音",&buddy_font_16,UI_TEXT);lv_obj_align(name,LV_ALIGN_LEFT_MID,42,0);
-    s_battery=ui_pixel_battery_create(top,206,6,UI_TEXT,&lv_font_montserrat_14);
+    s_battery=ui_pixel_battery_create(top,UI_STATUS_BATTERY_X,6,UI_TEXT,&lv_font_montserrat_14);
     text("AI語音輸入",&ui_font_20,UI_TEXT,12,48,216,28);
     s_mic=lv_obj_create(s_screen);lv_obj_remove_style_all(s_mic);lv_obj_remove_flag(s_mic,LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_pos(s_mic,88,100);lv_obj_set_size(s_mic,64,64);
@@ -35,7 +35,7 @@ esp_err_t app_ui_init(void) {
     block(s_mic,14,21,3,20,UI_TEXT_DIM);block(s_mic,47,21,3,20,UI_TEXT_DIM);
     block(s_mic,14,39,36,3,UI_TEXT_DIM);block(s_mic,30,42,4,12,UI_TEXT_DIM);block(s_mic,22,54,20,3,UI_TEXT_DIM);
     for(int i=0;i<7;i++)s_bars[i]=block(s_screen,61+i*18,153,10,2,UI_ACCENT);
-    s_elapsed=text("00:00",&lv_font_montserrat_32,UI_TEXT,12,157,216,38);
+    s_elapsed=text("00:00",&ui_digits_32,UI_TEXT,12,157,216,38);
     s_state=text("等待電腦連線",&ui_font_20,UI_WARNING,12,188,216,28);
     s_help=text("啟動電腦端轉發器",&buddy_font_16,UI_TEXT_DIM,12,220,216,22);
     s_channel=text("電腦輸入選擇\nCABLE Output\n轉發器輸出選擇\nCABLE Input",&buddy_font_16,UI_TEXT_DIM,12,137,216,112);
@@ -76,6 +76,8 @@ void app_ui_render(const app_ui_snapshot_t *snap){
     lv_obj_set_y(s_state,channel?100:recording?197:188);
     const char *state=snap->init_failed?"語音啟動失敗":!snap->link_up?"等待電腦連線":channel?"麥克風未就緒":recording?"正在傳音":snap->toast[0]?snap->toast:snap->net_busy?"網路不穩":"可以說話了";
     ui_pixel_label_set_text(s_state,state);ui_pixel_text_color(s_state,channel?UI_DANGER:!ready||snap->net_busy?UI_WARNING:UI_TEXT);
-    ui_pixel_label_set_text(s_help,snap->init_failed?"長按確定返回後重試":!snap->link_up?(snap->elapsed_ms>=10000?"需與電腦在同一 Wi-Fi":"啟動電腦端轉發器"):recording?"鬆開上鍵結束":snap->net_busy?"靠近路由器後重試":"對著裝置麥克風說話");
-    ui_pixel_label_set_text(s_keys[1],recording?"鬆開結束":"按住說話");
+    const char *finish = snap->pc_ptt ? "鬆開電腦熱鍵結束" : snap->tap_mode ? "再按上鍵結束" : "鬆開上鍵結束";
+    const char *begin = snap->tap_mode ? "點按上鍵開始錄音" : "按住上鍵或電腦熱鍵說話";
+    ui_pixel_label_set_text(s_help,snap->init_failed?"長按確定返回後重試":!snap->link_up?(snap->elapsed_ms>=10000?"需與電腦在同一 Wi-Fi":"啟動電腦端轉發器"):recording?finish:snap->net_busy?"靠近路由器後重試":begin);
+    ui_pixel_label_set_text(s_keys[1],snap->pc_ptt ? "電腦錄音中" : snap->tap_mode ? (recording ? "再按結束" : "點按錄音") : (recording ? "鬆開結束" : "按住說話"));
 }

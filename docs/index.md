@@ -31,6 +31,7 @@
 - [首頁設計背景](home-page-plan.md)
 - [隨身語音 UDP 協定](voice-udp-channel.md)
 - [小智應用整合](xiaozhi-app.md)
+- [上游 rc.63 版本說明](release-rc63.md)
 - [上游 rc.56 版本說明](release-rc56.md)
 - [上游 rc.56 驗證摘要](verification-rc56.json)
 
