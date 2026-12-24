@@ -1,6 +1,6 @@
 """Exercise real bounded allocator wrappers with the same link interception as IDF."""
 from pathlib import Path
-import subprocess,tempfile
+import subprocess,sys,tempfile
 root=Path(__file__).resolve().parents[1]
 with tempfile.TemporaryDirectory() as tmp:
     d=Path(tmp)
@@ -84,9 +84,17 @@ int main(){
     assert(heap_allocs==heap_frees);
 }
 '''.replace('#include <limits>','#include <limits>\n#include <initializer_list>'))
+    names=('esp_mbedtls_mem_calloc','esp_mbedtls_mem_free')
+    wrap=['-Wl,--wrap='+name for name in names]
+    if sys.platform=='darwin':
+        # ld64 has no --wrap: name the real definitions __real_X and alias X to __wrap_X.
+        heap=(d/'heap.cpp').read_text()
+        for name in names:heap=heap.replace(name,'__real_'+name)
+        (d/'heap.cpp').write_text(heap)
+        wrap=[f'-Wl,-alias,___wrap_{name},_{name}' for name in names]
     subprocess.run(['c++','-std=c++17','-Wall','-Wextra','-Werror','-fsanitize=address,undefined','-g',
       '-I'+str(d),'-I'+str(root/'components/passport_muse/sdk'),
       str(root/'components/passport_muse/sdk/muse_tls_memory.cpp'),str(d/'heap.cpp'),str(d/'sdk.cpp'),str(d/'test.cpp'),
-      '-Wl,--wrap=esp_mbedtls_mem_calloc','-Wl,--wrap=esp_mbedtls_mem_free','-o',str(d/'test')],check=True)
+      *wrap,'-o',str(d/'test')],check=True)
     subprocess.run([str(d/'test')],check=True)
 print('Muse TLS fixed storage: 1000 sessions, exclusive ownership, erasure, bounds, unrelated TLS passthrough: PASS')

@@ -50,11 +50,16 @@ if ! curl --fail --location --silent --show-error --retry 3 --retry-all-errors \
         --pattern "${archive_name}" --dir "${destination}"
 fi
 if command -v sha256sum >/dev/null 2>&1; then
-    printf '%s  %s\n' "${checksum}" "${archive_path}" | sha256sum --check --status
+    actual="$(sha256sum "${archive_path}" | awk '{print $1}')"
 elif command -v shasum >/dev/null 2>&1; then
-    [[ "$(shasum -a 256 "${archive_path}" | awk '{print $1}')" == "${checksum}" ]]
+    actual="$(shasum -a 256 "${archive_path}" | awk '{print $1}')"
 else
     echo "No SHA-256 verification tool is available" >&2
+    exit 1
+fi
+# An explicit test: a failing [[ ]] does not trigger set -e in macOS bash 3.2.
+if [[ "${actual}" != "${checksum}" ]]; then
+    echo "actionlint checksum mismatch: ${actual}" >&2
     exit 1
 fi
 tar -xzf "${archive_path}" -C "${destination}" actionlint

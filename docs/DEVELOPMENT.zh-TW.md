@@ -124,7 +124,7 @@ c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -Imain tests/t
 | `test_radio_source.py` | HLS 重新導向、分段、刷新、取消、清理與錯誤回應 |
 | `test_radio_hls.cc` | 滑動視窗、音訊變體、較高位元率與影片拒絕 |
 
-這份清單是針對本 fork 變更的檢查，不取代所有上游測試。上游 `tools/test-host.sh` 在 macOS Clang 有既有 `-Wnon-c-typedef-for-linkage` 錯誤，部分連結指令也使用 Linux 專用選項；因此本版沒有宣稱 macOS 上的完整套件通過。Linux／CI 應依其實際輸出判定，不把本機摘要當成 GitHub Actions 綠燈。
+這份清單是針對本 fork 變更的檢查，不取代所有上游測試。`tools/test-host.sh` 在 macOS 會自動關閉只有 Apple Clang 才有的警告並換用對應的連結選項，不需改動韌體原始碼；部分測試要讀 ESP-IDF 原始碼，請先載入 ESP-IDF 環境或設定 `IDF_PATH`。Linux／CI 應依其實際輸出判定，不把本機摘要當成 GitHub Actions 綠燈。
 
 ## 實機驗證與發布紀錄
 

@@ -67,8 +67,8 @@ static QueueHandle_t s_dispatch_queue=&queue_token;
 static BaseType_t queue_send(QueueHandle_t q,const void *item,unsigned ticks);
 #define xQueueSend queue_send
 static void stack_monitor_record(void *p) { (void)p; }
-static inline unsigned heap_caps_get_free_size(int c) { (void)c; return 20000; }
-static inline unsigned heap_caps_get_largest_free_block(int c) { (void)c; return 10000; }
+__attribute__((unused)) static inline unsigned heap_caps_get_free_size(int c) { (void)c; return 20000; }
+__attribute__((unused)) static inline unsigned heap_caps_get_largest_free_block(int c) { (void)c; return 10000; }
 static void mbedtls_platform_zeroize(void *p,size_t n) { memset(p,0,n); }
 static bool link_pairing_provisioning_session_valid(uint32_t g) { return session_valid && g==7; }
 static uint32_t link_pairing_mark_provisioning_active(void) { return generation; }

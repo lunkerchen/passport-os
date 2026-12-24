@@ -3,6 +3,14 @@
 # commands that share a file there in one unit. --force ignores the cached result.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+if [[ "$(uname -s)" == Darwin ]]; then
+    # The firmware and Linux CI use GCC. Drop the warnings only Apple Clang raises
+    # there, and spell --gc-sections the way ld64 does. Clang reads this variable.
+    CCC_OVERRIDE_OPTIONS='# +-Wno-non-c-typedef-for-linkage +-Wno-deprecated'
+    CCC_OVERRIDE_OPTIONS+=' +-Wno-deprecated-declarations +-Wno-unused-const-variable'
+    CCC_OVERRIDE_OPTIONS+=' s/-Wl,--gc-sections/-Wl,-dead_strip/'
+    export CCC_OVERRIDE_OPTIONS
+fi
 python3 tools/run_cached.py "$@" host-tests python3 tools/run_host_units.py <<'UNITS'
 python3 tests/test_voice_memory.py
 
