@@ -33,7 +33,7 @@ idf.py -B build merge-bin -o FoloToy-AI-Passport-full.bin
 python3 tools/verify_firmware.py build
 ```
 
-`python3 tools/check_repo.py --firmware-fork` 做仓库检查；`bash tools/validate.sh --static` 还会运行 actionlint 和完整主机测试，首次缺工具时安装脚本需要联网。Git 关联与当前审阅分支以 `docs/CURRENT.md` 为准。
+`python3 tools/check_repo.py --firmware-fork` 做仓库检查；`bash tools/validate.sh --static` 还会运行 actionlint 和完整主机测试，首次缺工具时安装脚本需要联网。主机测试并行运行；源码、依赖与工具链都未变时，`test-host.sh` 与 `validate.sh --firmware` 直接重放 `.cache/ci/` 中的上次结果（失败也重放），改动后固件在 `build-validate/` 增量构建。交付固件前加 `--force`：忽略缓存并从空目录完整构建。Git 关联与当前审阅分支以 `docs/CURRENT.md` 为准。
 
 ## 设备更新
 

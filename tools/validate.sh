@@ -1,11 +1,18 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-mode="${1:---all}"
+mode=--all
+force=
+for argument in "$@"; do
+    case "${argument}" in
+        --force) force=--force ;;
+        *) mode="${argument}" ;;
+    esac
+done
 repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 
 usage() {
-    echo "Usage: $0 [--all|--static|--firmware]" >&2
+    echo "Usage: $0 [--all|--static|--firmware] [--force]" >&2
 }
 
 run_static_checks() {
@@ -25,21 +32,28 @@ run_static_checks() {
     fi
     "${actionlint_bin}" -color .github/workflows/*.yml
 
-    bash tools/test-host.sh
-
+    bash tools/test-host.sh ${force}
 }
 
-run_firmware_checks() (
-    local validation_build_dir
-
+run_firmware_checks() {
     if ! command -v idf.py >/dev/null 2>&1; then
         echo "ERROR: idf.py is not available; activate ESP-IDF 5.5.3 first." >&2
         return 1
     fi
 
-    validation_build_dir="$(mktemp -d /tmp/ai-passport-firmware.XXXXXX)"
-    trap 'case "${validation_build_dir}" in /tmp/ai-passport-firmware.*) rm -rf -- "${validation_build_dir}" ;; esac' EXIT
+    # --force also discards the incremental build directory.
+    if [[ -n "${force}" ]]; then
+        rm -rf -- "${repo_root}/build-validate"
+    fi
+    python3 tools/run_cached.py ${force} --output build/FoloToy-AI-Passport-full.bin \
+        firmware bash tools/validate.sh --firmware-build </dev/null
+}
 
+build_firmware() {
+    local validation_build_dir="${repo_root}/build-validate"
+
+    # Regenerate sdkconfig from the tracked defaults, as build.sh release does.
+    rm -f -- "${validation_build_dir}/sdkconfig"
     SDKCONFIG_DEFAULTS="${repo_root}/sdkconfig.defaults" \
         idf.py -B "${validation_build_dir}" \
         -D "SDKCONFIG=${validation_build_dir}/sdkconfig" \
@@ -52,7 +66,7 @@ run_firmware_checks() (
         "${validation_build_dir}/FoloToy-AI-Passport-full.bin" \
         "${repo_root}/build/FoloToy-AI-Passport-full.bin"
     echo "Firmware build: PASS"
-)
+}
 
 cd "${repo_root}"
 case "${mode}" in
@@ -65,6 +79,9 @@ case "${mode}" in
         ;;
     --firmware)
         run_firmware_checks
+        ;;
+    --firmware-build)
+        build_firmware
         ;;
     *)
         usage
