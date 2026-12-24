@@ -56,7 +56,9 @@ int main(void) {
 with tempfile.TemporaryDirectory() as tmp:
     path = Path(tmp) / 'vm_api_test.c'
     path.write_text(prelude + code + checks)
-    cjson = Path(os.environ.get('IDF_PATH', '/opt/esp-idf')) / 'components/json/cJSON'
+    cjson = Path(os.environ.get('IDF_PATH') or '/opt/esp-idf') / 'components/json/cJSON'
+    if not (cjson / 'cJSON.c').is_file():
+        cjson = ROOT / 'tests/vendor/cjson'
     subprocess.run([os.environ.get('CC', 'cc'), '-std=gnu11', '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-fsanitize=address,undefined',
                     '-I', str(cjson), '-I', str(SDK), str(path), str(cjson / 'cJSON.c'), '-o', str(path.with_suffix(''))], check=True)
     subprocess.run([str(path.with_suffix(''))], check=True)
